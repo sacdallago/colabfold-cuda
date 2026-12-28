@@ -1553,7 +1553,9 @@ static int foldMain(int argc, char** argv) {
     // the distogram's contact probabilities, for the confidences file (off the residue batch)
     // (a sharded pair: after the diffusion, once rank 0 holds the whole pair)
     // (out == "/dev/null": no confidences file is written unless many samples write their own)
-    const bool needContact = out != "/dev/null";
+    const bool needIface = !sharded(t) && lfmath::allowToma() && lfmath::tomaIfaceOn() && M.has("batch.asymId") &&
+                           lfmath::tomaHasMultiChain(M.i("batch.asymId"), M.has("batch.seqMask") ? M.f("batch.seqMask") : nullptr, t.n);
+    const bool needContact = (out != "/dev/null") || needIface;
     static const bool contactOnce = !(getenv("AF3_CONTACT_ONCE") && !atoi(getenv("AF3_CONTACT_ONCE")));
     struct ContactReady {
       std::vector<float> contact;
