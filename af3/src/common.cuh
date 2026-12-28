@@ -240,9 +240,19 @@ inline bool tomaHasMultiChain(const int* asymId, const float* seqMask, int n) {
   }
   return false;
 }
-inline void buildTomaIfaceMask(const float* contact, const int* asymId, const float* seqMask, int n, float probThr = 0.05f) {
+inline float tomaIfaceThr() {
+  static const float v = getenv("AF3_TOMA_IFACE_THR") ? (float)atof(getenv("AF3_TOMA_IFACE_THR")) : 0.05f;
+  return v;
+}
+inline int tomaIfaceDil() {
+  static const int v = getenv("AF3_TOMA_IFACE_DIL") ? atoi(getenv("AF3_TOMA_IFACE_DIL")) : 1;
+  return v;
+}
+inline void buildTomaIfaceMask(const float* contact, const int* asymId, const float* seqMask, int n) {
   TOMA_IFACE_MASK.clear();
   if (!tomaIfaceOn() || !contact || !asymId || n <= 1) return;
+  const float probThr = tomaIfaceThr();
+  const int dil = tomaIfaceDil();
   TOMA_IFACE_MASK.assign((size_t)n, 0);
   int kept = 0;
   for (int i = 0; i < n; ++i) {
@@ -252,14 +262,20 @@ inline void buildTomaIfaceMask(const float* contact, const int* asymId, const fl
     for (int j = 0; j < n; ++j) {
       if (asymId[j] != ci && row[j] > probThr) {
         TOMA_IFACE_MASK[i] = 1;
-        if (i > 0 && asymId[i - 1] == ci) TOMA_IFACE_MASK[i - 1] = 1;
-        if (i + 1 < n && asymId[i + 1] == ci) TOMA_IFACE_MASK[i + 1] = 1;
+        if (dil > 0) {
+          if (i > 0 && asymId[i - 1] == ci) TOMA_IFACE_MASK[i - 1] = 1;
+          if (i + 1 < n && asymId[i + 1] == ci) TOMA_IFACE_MASK[i + 1] = 1;
+        }
         break;
       }
     }
   }
   for (int i = 0; i < n; ++i) kept += TOMA_IFACE_MASK[i];
-  if (getenv("AF3_TOMA_IFACE_SAY")) fprintf(stderr, "toma iface: kept %d/%d tokens 1:1 (%.1f%% bulk mergeable)\n", kept, n, 100.0 * (n - kept) / n);
+  if (getenv("AF3_TOMA_IFACE_SAY")) {
+    fprintf(stderr, "toma iface: kept %d/%d tokens 1:1 (%.1f%% bulk mergeable, thr=%.2f dil=%d) mask=", kept, n, 100.0 * (n - kept) / n, probThr, dil);
+    for (int i = 0; i < n; ++i) fputc(TOMA_IFACE_MASK[i] ? '1' : '0', stderr);
+    fputc(10, stderr);
+  }
 }
 
 // (#405 / #1114: fine-sigma diffusion band for steps ending below AF3_ATOM_LATE_SIGMA (default 0.08 A on levels[step]):
