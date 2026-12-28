@@ -1583,7 +1583,7 @@ static int foldMain(int argc, char** argv) {
       size_t cPairs = 0;
       if (contactOnce && !M.flag("trunk.dialect.structuralTokens") && contactProbabilitiesAsync(t, contactAsyncBuf, cPairs)) {
         contactAsyncStarted = true;
-        const bool wantMany = seedList.size() > 1 || samples > 1;
+        const bool wantMany = (out != "/dev/null") && (seedList.size() > 1 || samples > 1);
         const int nTok = t.n;
         const int* asymPtr = M.i(M.has("batch.outputAsymId") ? "batch.outputAsymId" : "batch.asymId");
         const int* resPtr = M.i("batch.residueIndex");
@@ -1625,7 +1625,7 @@ static int foldMain(int argc, char** argv) {
       }
     }
     std::shared_future<std::string> contactText;
-    if (!contactAsyncStarted && contactOnce && (seedList.size() > 1 || samples > 1) && !contact.empty())
+    if (!contactAsyncStarted && contactOnce && (out != "/dev/null") && (seedList.size() > 1 || samples > 1) && !contact.empty())
       contactText = std::async(std::launch::async, [&contact, n = t.n] { return renderMatrix2(contact, n); }).share();
     // --save-embeddings / --save-distogram: what AF3's --save_embeddings and --save_distogram write -
     // the trunk's final single (tokens x 384) and pair (tokens x tokens x 128) representations, and
