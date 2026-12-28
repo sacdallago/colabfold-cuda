@@ -1349,7 +1349,7 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
     if (tid < 64) {
       sObH[tid] = packH(p.bc[2 * tid], p.bc[2 * tid + 1]);
       sGbH[tid] = packH(0.5f * p.bi[2 * tid], 0.5f * p.bi[2 * tid + 1]);
-      if constexpr (QKV8) { if (tid < 16) sQkvSc[tid] = p.g_gin[tid]; }
+      if constexpr (QKV8) { if (tid < 4) sQkvSc[12 + tid] = p.g_gin[384 + tid]; }
     }
     const int stride = (int)gridDim.x * RW, first = (int)blockIdx.x + wg * (int)gridDim.x;
     const int nIter  = first < p.tiles ? (p.tiles - first + stride - 1) / stride : 0;
@@ -1768,10 +1768,7 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
                                   : (blk == 0) ? (kr == 4u || kr == 5u ? (uint16_t)0xfefeu : (uint16_t)0xfcfcu)
                                                : (kr == 3u ? (uint16_t)0xfcfcu : (uint16_t)0xfefeu);
             const float mSc = ((blk == 1) ? 4.f : p.q8s) * krSc;
-            const float sA0 = invA * (sQkvSc[4 * blk + 0] * mSc), sB0 = invB * (sQkvSc[4 * blk + 0] * mSc);
-            const float sA1 = invA * (sQkvSc[4 * blk + 1] * mSc), sB1 = invB * (sQkvSc[4 * blk + 1] * mSc);
-            const float sA2 = invA * (sQkvSc[4 * blk + 2] * mSc), sB2 = invB * (sQkvSc[4 * blk + 2] * mSc);
-            const float sA3 = invA * (sQkvSc[4 * blk + 3] * mSc), sB3 = invB * (sQkvSc[4 * blk + 3] * mSc);
+            const float* qScBase = p.g_gin + 128 * blk + 2 * q;
             const uint32_t sw = (uint32_t)(rl & 7);
             const bool pkQ = (blk == 0) && p.qPk;
             const uint32_t rowB = pkQ ? 32u : 128u, swP = ((uint32_t)rl >> 2) & 1u;
@@ -1779,13 +1776,13 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
             if (!skipOld) {
 #pragma unroll
               for (int nb = 0; nb < 16; ++nb) {
-                const float sA = (nb < 4) ? sA0 : (nb < 8) ? sA1 : (nb < 12) ? sA2 : sA3;
-                const float sB = (nb < 4) ? sB0 : (nb < 8) ? sB1 : (nb < 12) ? sB2 : sB3;
+                const float2 sc2 = __ldg(reinterpret_cast<const float2*>(qScBase + 8 * nb));
+                const float sA0 = invA * (sc2.x * mSc), sA1 = invA * (sc2.y * mSc), sB0 = invB * (sc2.x * mSc), sB1 = invB * (sc2.y * mSc);
                 const uint32_t off = pkQ ? ((uint32_t)(nb >> 2) * 2048u + ((((uint32_t)(nb >> 1) & 1u) ^ swP) << 4) + ((uint32_t)(nb & 1) << 3) + 2u * q)
                                          : ((((uint32_t)(nb >> 1) ^ sw) << 4) + ((uint32_t)(nb & 1) << 3) + 2u * q);
                 uint16_t e0, e1;
-                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(e0) : "f"((float)acc[4 * nb] * sA),     "f"((float)acc[4 * nb + 1] * sA));
-                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(e1) : "f"((float)acc[4 * nb + 2] * sB), "f"((float)acc[4 * nb + 3] * sB));
+                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(e0) : "f"((float)acc[4 * nb] * sA0),     "f"((float)acc[4 * nb + 1] * sA1));
+                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(e1) : "f"((float)acc[4 * nb + 2] * sB0), "f"((float)acc[4 * nb + 3] * sB1));
                 e0 &= krMask; e1 &= krMask;
                 *reinterpret_cast<uint16_t*>(Ys + (uint32_t)rl * rowB + off)       = e0;
                 *reinterpret_cast<uint16_t*>(Ys + (uint32_t)(rl + 8) * rowB + off) = e1;
@@ -1818,10 +1815,10 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
                 const uint32_t sw8 = (uint32_t)(tkSlot & 1) << 4;
 #pragma unroll
                 for (int nb = 0; nb < 16; ++nb) {
-                  const float sA = (nb < 4) ? sA0 : (nb < 8) ? sA1 : (nb < 12) ? sA2 : sA3;
-                  const float sB = (nb < 4) ? sB0 : (nb < 8) ? sB1 : (nb < 12) ? sB2 : sB3;
-                  float a0 = (float)acc[4 * nb] * sA,     a1 = (float)acc[4 * nb + 1] * sA;
-                  float b0 = (float)acc[4 * nb + 2] * sB, b1 = (float)acc[4 * nb + 3] * sB;
+                  const float2 sc2 = __ldg(reinterpret_cast<const float2*>(qScBase + 8 * nb));
+                  const float sA0 = invA * (sc2.x * mSc), sA1 = invA * (sc2.y * mSc), sB0 = invB * (sc2.x * mSc), sB1 = invB * (sc2.y * mSc);
+                  float a0 = (float)acc[4 * nb] * sA0,     a1 = (float)acc[4 * nb + 1] * sA1;
+                  float b0 = (float)acc[4 * nb + 2] * sB0, b1 = (float)acc[4 * nb + 3] * sB1;
                   a0 += __shfl_xor_sync(~0u, a0, 4); a0 += __shfl_xor_sync(~0u, a0, 8); a0 += __shfl_xor_sync(~0u, a0, 16);
                   a1 += __shfl_xor_sync(~0u, a1, 4); a1 += __shfl_xor_sync(~0u, a1, 8); a1 += __shfl_xor_sync(~0u, a1, 16);
                   b0 += __shfl_xor_sync(~0u, b0, 4); b0 += __shfl_xor_sync(~0u, b0, 8); b0 += __shfl_xor_sync(~0u, b0, 16);
@@ -1853,10 +1850,10 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
                 const uint32_t swHi = (((uint32_t)kHi >> 2) & 1u) << 4;
 #pragma unroll
                 for (int nb = 0; nb < 16; ++nb) {
-                  const float sA = (nb < 4) ? sA0 : (nb < 8) ? sA1 : (nb < 12) ? sA2 : sA3;
-                  const float sB = (nb < 4) ? sB0 : (nb < 8) ? sB1 : (nb < 12) ? sB2 : sB3;
-                  float a0 = (float)acc[4 * nb] * sA,     a1 = (float)acc[4 * nb + 1] * sA;
-                  float b0 = (float)acc[4 * nb + 2] * sB, b1 = (float)acc[4 * nb + 3] * sB;
+                  const float2 sc2 = __ldg(reinterpret_cast<const float2*>(qScBase + 8 * nb));
+                  const float sA0 = invA * (sc2.x * mSc), sA1 = invA * (sc2.y * mSc), sB0 = invB * (sc2.x * mSc), sB1 = invB * (sc2.y * mSc);
+                  float a0 = (float)acc[4 * nb] * sA0,     a1 = (float)acc[4 * nb + 1] * sA1;
+                  float b0 = (float)acc[4 * nb + 2] * sB0, b1 = (float)acc[4 * nb + 3] * sB1;
                   a0 += __shfl_xor_sync(~0u, a0, 4); a0 += __shfl_xor_sync(~0u, a0, 8);
                   a1 += __shfl_xor_sync(~0u, a1, 4); a1 += __shfl_xor_sync(~0u, a1, 8);
                   b0 += __shfl_xor_sync(~0u, b0, 4); b0 += __shfl_xor_sync(~0u, b0, 8);
@@ -1882,12 +1879,12 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
               } else {
 #pragma unroll
                 for (int nb = 0; nb < 16; ++nb) {
-                  const float sA = (nb < 4) ? sA0 : (nb < 8) ? sA1 : (nb < 12) ? sA2 : sA3;
-                  const float sB = (nb < 4) ? sB0 : (nb < 8) ? sB1 : (nb < 12) ? sB2 : sB3;
+                  const float2 sc2 = __ldg(reinterpret_cast<const float2*>(qScBase + 8 * nb));
+                  const float sA0 = invA * (sc2.x * mSc), sA1 = invA * (sc2.y * mSc), sB0 = invB * (sc2.x * mSc), sB1 = invB * (sc2.y * mSc);
                   const uint32_t off = ((uint32_t)(nb >> 2) * 2048u + ((uint32_t)(nb & 3) << 3) + 2u * q) ^ (((uint32_t)(rl >> 2) & 1u) << 4);
                   uint16_t e0, e1;
-                  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(e0) : "f"((float)acc[4 * nb] * sA),     "f"((float)acc[4 * nb + 1] * sA));
-                  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(e1) : "f"((float)acc[4 * nb + 2] * sB), "f"((float)acc[4 * nb + 3] * sB));
+                  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(e0) : "f"((float)acc[4 * nb] * sA0),     "f"((float)acc[4 * nb + 1] * sA1));
+                  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(e1) : "f"((float)acc[4 * nb + 2] * sB0), "f"((float)acc[4 * nb + 3] * sB1));
                   e0 &= krMask; e1 &= krMask;
                   *reinterpret_cast<uint16_t*>(Ys + rl * 32 + off)       = e0;
                   *reinterpret_cast<uint16_t*>(Ys + (rl + 8) * 32 + off) = e1;
@@ -1919,13 +1916,13 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
               if (tkSlot >= 0 && p.tkG == 8) {
 #pragma unroll
                 for (int grp = 0; grp < 4; ++grp) {
-                  const float sA = invA * (sQkvSc[8 + grp] * vSc);
-                  const float sB = invB * (sQkvSc[8 + grp] * vSc);
 #pragma unroll
                   for (int ii = 0; ii < 4; ++ii) {
                     const int nb = 4 * grp + ii;
-                    float a0 = (float)acc[4 * nb] * sA,     a1 = (float)acc[4 * nb + 1] * sA;
-                    float b0 = (float)acc[4 * nb + 2] * sB, b1 = (float)acc[4 * nb + 3] * sB;
+                    const float2 sc2 = __ldg(reinterpret_cast<const float2*>(p.g_gin + 256 + 8 * nb + 2 * q));
+                    const float sA0 = invA * (sc2.x * vSc), sA1 = invA * (sc2.y * vSc), sB0 = invB * (sc2.x * vSc), sB1 = invB * (sc2.y * vSc);
+                    float a0 = (float)acc[4 * nb] * sA0,     a1 = (float)acc[4 * nb + 1] * sA1;
+                    float b0 = (float)acc[4 * nb + 2] * sB0, b1 = (float)acc[4 * nb + 3] * sB1;
                     a0 += __shfl_xor_sync(~0u, a0, 4); a0 += __shfl_xor_sync(~0u, a0, 8); a0 += __shfl_xor_sync(~0u, a0, 16);
                     a1 += __shfl_xor_sync(~0u, a1, 4); a1 += __shfl_xor_sync(~0u, a1, 8); a1 += __shfl_xor_sync(~0u, a1, 16);
                     b0 += __shfl_xor_sync(~0u, b0, 4); b0 += __shfl_xor_sync(~0u, b0, 8); b0 += __shfl_xor_sync(~0u, b0, 16);
@@ -1956,13 +1953,13 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
                 const int kLo = 2 * wiw + (lane >> 4);
 #pragma unroll
                 for (int grp = 0; grp < 4; ++grp) {
-                  const float sA = invA * (sQkvSc[8 + grp] * vSc);
-                  const float sB = invB * (sQkvSc[8 + grp] * vSc);
 #pragma unroll
                   for (int ii = 0; ii < 4; ++ii) {
                     const int nb = 4 * grp + ii;
-                    float a0 = (float)acc[4 * nb] * sA,     a1 = (float)acc[4 * nb + 1] * sA;
-                    float b0 = (float)acc[4 * nb + 2] * sB, b1 = (float)acc[4 * nb + 3] * sB;
+                    const float2 sc2 = __ldg(reinterpret_cast<const float2*>(p.g_gin + 256 + 8 * nb + 2 * q));
+                    const float sA0 = invA * (sc2.x * vSc), sA1 = invA * (sc2.y * vSc), sB0 = invB * (sc2.x * vSc), sB1 = invB * (sc2.y * vSc);
+                    float a0 = (float)acc[4 * nb] * sA0,     a1 = (float)acc[4 * nb + 1] * sA1;
+                    float b0 = (float)acc[4 * nb + 2] * sB0, b1 = (float)acc[4 * nb + 3] * sB1;
                     a0 += __shfl_xor_sync(~0u, a0, 4); a0 += __shfl_xor_sync(~0u, a0, 8);
                     a1 += __shfl_xor_sync(~0u, a1, 4); a1 += __shfl_xor_sync(~0u, a1, 8);
                     b0 += __shfl_xor_sync(~0u, b0, 4); b0 += __shfl_xor_sync(~0u, b0, 8);
@@ -1992,15 +1989,15 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
               } else {
 #pragma unroll
                 for (int grp = 0; grp < 4; ++grp) {
-                  const float sA = invA * (sQkvSc[8 + grp] * vSc);
-                  const float sB = invB * (sQkvSc[8 + grp] * vSc);
                   uint32_t rg[4];
 #pragma unroll
                   for (int ii = 0; ii < 4; ++ii) {
                     const int nb = 4 * grp + ii;
+                    const float2 sc2 = __ldg(reinterpret_cast<const float2*>(p.g_gin + 256 + 8 * nb + 2 * q));
+                    const float sA0 = invA * (sc2.x * vSc), sA1 = invA * (sc2.y * vSc), sB0 = invB * (sc2.x * vSc), sB1 = invB * (sc2.y * vSc);
                     uint16_t eA, eB;
-                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(eA) : "f"((float)acc[4 * nb] * sA),     "f"((float)acc[4 * nb + 1] * sA));
-                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(eB) : "f"((float)acc[4 * nb + 2] * sB), "f"((float)acc[4 * nb + 3] * sB));
+                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(eA) : "f"((float)acc[4 * nb] * sA0),     "f"((float)acc[4 * nb + 1] * sA1));
+                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(eB) : "f"((float)acc[4 * nb + 2] * sB0), "f"((float)acc[4 * nb + 3] * sB1));
                     rg[ii] = __byte_perm((uint32_t)eA, (uint32_t)eB, 0x5140u) & vMask;
                   }
                   const uint32_t c = (uint32_t)(32 * grp + lane);
@@ -2024,17 +2021,13 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
               }
             } else {
               const float vMult = p.vs;
-              const float sA0 = invA * (sQkvSc[8] * vMult),  sB0 = invB * (sQkvSc[8] * vMult);
-              const float sA1 = invA * (sQkvSc[9] * vMult),  sB1 = invB * (sQkvSc[9] * vMult);
-              const float sA2 = invA * (sQkvSc[10] * vMult), sB2 = invB * (sQkvSc[10] * vMult);
-              const float sA3 = invA * (sQkvSc[11] * vMult), sB3 = invB * (sQkvSc[11] * vMult);
 #pragma unroll
               for (int nb = 0; nb < 16; ++nb) {
-                const float sA = (nb < 4) ? sA0 : (nb < 8) ? sA1 : (nb < 12) ? sA2 : sA3;
-                const float sB = (nb < 4) ? sB0 : (nb < 8) ? sB1 : (nb < 12) ? sB2 : sB3;
+                const float2 sc2 = __ldg(reinterpret_cast<const float2*>(p.g_gin + 256 + 8 * nb + 2 * q));
+                const float sA0 = invA * (sc2.x * vMult), sA1 = invA * (sc2.y * vMult), sB0 = invB * (sc2.x * vMult), sB1 = invB * (sc2.y * vMult);
                 const uint32_t off = (uint32_t)(nb >> 3) * 8192u + ((uint32_t)((nb & 7) ^ (rl & 7)) << 4) + 4u * q;
-                *reinterpret_cast<uint32_t*>(Ys + off + rl * 128)       = packH((float)acc[4 * nb] * sA,     (float)acc[4 * nb + 1] * sA);
-                *reinterpret_cast<uint32_t*>(Ys + off + (rl + 8) * 128) = packH((float)acc[4 * nb + 2] * sB, (float)acc[4 * nb + 3] * sB);
+                *reinterpret_cast<uint32_t*>(Ys + off + rl * 128)       = packH((float)acc[4 * nb] * sA0,     (float)acc[4 * nb + 1] * sA1);
+                *reinterpret_cast<uint32_t*>(Ys + off + (rl + 8) * 128) = packH((float)acc[4 * nb + 2] * sB0, (float)acc[4 * nb + 3] * sB1);
               }
               asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
               barSync(1 + wg);
@@ -2075,21 +2068,20 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
               const float krSc = (kr == 0u) ? 1.f : ((kr == 4u || kr == 5u) ? 1.045f : 1.14f);
               const uint16_t krMask = (kr == 0u) ? (uint16_t)0xffffu : ((kr == 4u || kr == 5u) ? (uint16_t)0xfefeu : (uint16_t)0xfcfcu);
               const float mSc = p.q8s * krSc;
-              const float sA0 = invA * (sQkvSc[2 * HALF + 0] * mSc), sB0 = invB * (sQkvSc[2 * HALF + 0] * mSc);
-              const float sA1 = invA * (sQkvSc[2 * HALF + 1] * mSc), sB1 = invB * (sQkvSc[2 * HALF + 1] * mSc);
+              const float* qScBase = p.g_gin + 2 * q;
               const uint32_t sw = (uint32_t)(rl & 7);
               const bool pkQ = p.qPk;
               const uint32_t rowB = pkQ ? 32u : 128u, swP = ((uint32_t)rl >> 2) & 1u;
 #pragma unroll
               for (int j = 0; j < 8; ++j) {
                 const int nb = 8 * HALF + j;
-                const float sA = (j < 4) ? sA0 : sA1;
-                const float sB = (j < 4) ? sB0 : sB1;
+                const float2 sc2 = __ldg(reinterpret_cast<const float2*>(qScBase + 8 * nb));
+                const float sA0 = invA * (sc2.x * mSc), sA1 = invA * (sc2.y * mSc), sB0 = invB * (sc2.x * mSc), sB1 = invB * (sc2.y * mSc);
                 const uint32_t off = pkQ ? ((uint32_t)(nb >> 2) * 2048u + ((((uint32_t)(nb >> 1) & 1u) ^ swP) << 4) + ((uint32_t)(nb & 1) << 3) + 2u * q)
                                          : ((((uint32_t)(nb >> 1) ^ sw) << 4) + ((uint32_t)(nb & 1) << 3) + 2u * q);
                 uint16_t e0, e1;
-                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(e0) : "f"((float)acc[4 * j] * sA),     "f"((float)acc[4 * j + 1] * sA));
-                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(e1) : "f"((float)acc[4 * j + 2] * sB), "f"((float)acc[4 * j + 3] * sB));
+                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(e0) : "f"((float)acc[4 * j] * sA0),     "f"((float)acc[4 * j + 1] * sA1));
+                asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(e1) : "f"((float)acc[4 * j + 2] * sB0), "f"((float)acc[4 * j + 3] * sB1));
                 e0 &= krMask; e1 &= krMask;
                 *reinterpret_cast<uint16_t*>(Ys + (uint32_t)rl * rowB + off)       = e0;
                 *reinterpret_cast<uint16_t*>(Ys + (uint32_t)(rl + 8) * rowB + off) = e1;
@@ -2111,18 +2103,17 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
               const float krSc = (kr == 0u || kr == 6u) ? 1.f : (kr == 3u ? 1.14f : 1.045f);
               const uint16_t krMask = (kr == 0u || kr == 6u) ? (uint16_t)0xffffu : (kr == 3u ? (uint16_t)0xfcfcu : (uint16_t)0xfefeu);
               const float mSc = 4.f * krSc;
-              const float sA0 = invA * (sQkvSc[4 + 2 * HALF + 0] * mSc), sB0 = invB * (sQkvSc[4 + 2 * HALF + 0] * mSc);
-              const float sA1 = invA * (sQkvSc[4 + 2 * HALF + 1] * mSc), sB1 = invB * (sQkvSc[4 + 2 * HALF + 1] * mSc);
+              const float* kScBase = p.g_gin + 128 + 2 * q;
               const int tkSlot = (TK && p.tkTileSlot) ? p.tkTileSlot[j0 / 64] : -1000000;
               if (tkSlot >= 0 && p.tkG == 8) {
                 const uint32_t sw8 = (uint32_t)(tkSlot & 1) << 4;
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
                   const int nb = 8 * HALF + j;
-                  const float sA = (j < 4) ? sA0 : sA1;
-                  const float sB = (j < 4) ? sB0 : sB1;
-                  float a0 = (float)acc[4 * j] * sA,     a1 = (float)acc[4 * j + 1] * sA;
-                  float b0 = (float)acc[4 * j + 2] * sB, b1 = (float)acc[4 * j + 3] * sB;
+                  const float2 sc2 = __ldg(reinterpret_cast<const float2*>(kScBase + 8 * nb));
+                  const float sA0 = invA * (sc2.x * mSc), sA1 = invA * (sc2.y * mSc), sB0 = invB * (sc2.x * mSc), sB1 = invB * (sc2.y * mSc);
+                  float a0 = (float)acc[4 * j] * sA0,     a1 = (float)acc[4 * j + 1] * sA1;
+                  float b0 = (float)acc[4 * j + 2] * sB0, b1 = (float)acc[4 * j + 3] * sB1;
                   a0 += __shfl_xor_sync(~0u, a0, 4); a0 += __shfl_xor_sync(~0u, a0, 8); a0 += __shfl_xor_sync(~0u, a0, 16);
                   a1 += __shfl_xor_sync(~0u, a1, 4); a1 += __shfl_xor_sync(~0u, a1, 8); a1 += __shfl_xor_sync(~0u, a1, 16);
                   b0 += __shfl_xor_sync(~0u, b0, 4); b0 += __shfl_xor_sync(~0u, b0, 8); b0 += __shfl_xor_sync(~0u, b0, 16);
@@ -2157,10 +2148,10 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
                   const int nb = 8 * HALF + j;
-                  const float sA = (j < 4) ? sA0 : sA1;
-                  const float sB = (j < 4) ? sB0 : sB1;
-                  float a0 = (float)acc[4 * j] * sA,     a1 = (float)acc[4 * j + 1] * sA;
-                  float b0 = (float)acc[4 * j + 2] * sB, b1 = (float)acc[4 * j + 3] * sB;
+                  const float2 sc2 = __ldg(reinterpret_cast<const float2*>(kScBase + 8 * nb));
+                  const float sA0 = invA * (sc2.x * mSc), sA1 = invA * (sc2.y * mSc), sB0 = invB * (sc2.x * mSc), sB1 = invB * (sc2.y * mSc);
+                  float a0 = (float)acc[4 * j] * sA0,     a1 = (float)acc[4 * j + 1] * sA1;
+                  float b0 = (float)acc[4 * j + 2] * sB0, b1 = (float)acc[4 * j + 3] * sB1;
                   a0 += __shfl_xor_sync(~0u, a0, 4); a0 += __shfl_xor_sync(~0u, a0, 8);
                   a1 += __shfl_xor_sync(~0u, a1, 4); a1 += __shfl_xor_sync(~0u, a1, 8);
                   b0 += __shfl_xor_sync(~0u, b0, 4); b0 += __shfl_xor_sync(~0u, b0, 8);
@@ -2189,12 +2180,12 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
                   const int nb = 8 * HALF + j;
-                  const float sA = (j < 4) ? sA0 : sA1;
-                  const float sB = (j < 4) ? sB0 : sB1;
+                  const float2 sc2 = __ldg(reinterpret_cast<const float2*>(kScBase + 8 * nb));
+                  const float sA0 = invA * (sc2.x * mSc), sA1 = invA * (sc2.y * mSc), sB0 = invB * (sc2.x * mSc), sB1 = invB * (sc2.y * mSc);
                   const uint32_t off = ((uint32_t)(nb >> 2) * 2048u + ((uint32_t)(nb & 3) << 3) + 2u * q) ^ (((uint32_t)(rl >> 2) & 1u) << 4);
                   uint16_t e0, e1;
-                  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(e0) : "f"((float)acc[4 * j] * sA),     "f"((float)acc[4 * j + 1] * sA));
-                  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(e1) : "f"((float)acc[4 * j + 2] * sB), "f"((float)acc[4 * j + 3] * sB));
+                  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(e0) : "f"((float)acc[4 * j] * sA0),     "f"((float)acc[4 * j + 1] * sA1));
+                  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(e1) : "f"((float)acc[4 * j + 2] * sB0), "f"((float)acc[4 * j + 3] * sB1));
                   e0 &= krMask; e1 &= krMask;
                   *reinterpret_cast<uint16_t*>(Ys + rl * 32 + off)       = e0;
                   *reinterpret_cast<uint16_t*>(Ys + (rl + 8) * 32 + off) = e1;
@@ -2229,13 +2220,13 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
 #pragma unroll
                 for (int g2 = 0; g2 < 2; ++g2) {
                   const int grp = 2 * HALF + g2;
-                  const float sA = invA * (sQkvSc[8 + grp] * vSc);
-                  const float sB = invB * (sQkvSc[8 + grp] * vSc);
 #pragma unroll
                   for (int ii = 0; ii < 4; ++ii) {
-                    const int j = 4 * g2 + ii;
-                    float a0 = (float)acc[4 * j] * sA,     a1 = (float)acc[4 * j + 1] * sA;
-                    float b0 = (float)acc[4 * j + 2] * sB, b1 = (float)acc[4 * j + 3] * sB;
+                    const int j = 4 * g2 + ii, nb = 4 * grp + ii;
+                    const float2 sc2 = __ldg(reinterpret_cast<const float2*>(p.g_gin + 256 + 8 * nb + 2 * q));
+                    const float sA0 = invA * (sc2.x * vSc), sA1 = invA * (sc2.y * vSc), sB0 = invB * (sc2.x * vSc), sB1 = invB * (sc2.y * vSc);
+                    float a0 = (float)acc[4 * j] * sA0,     a1 = (float)acc[4 * j + 1] * sA1;
+                    float b0 = (float)acc[4 * j + 2] * sB0, b1 = (float)acc[4 * j + 3] * sB1;
                     a0 += __shfl_xor_sync(~0u, a0, 4); a0 += __shfl_xor_sync(~0u, a0, 8); a0 += __shfl_xor_sync(~0u, a0, 16);
                     a1 += __shfl_xor_sync(~0u, a1, 4); a1 += __shfl_xor_sync(~0u, a1, 8); a1 += __shfl_xor_sync(~0u, a1, 16);
                     b0 += __shfl_xor_sync(~0u, b0, 4); b0 += __shfl_xor_sync(~0u, b0, 8); b0 += __shfl_xor_sync(~0u, b0, 16);
@@ -2269,13 +2260,13 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
 #pragma unroll
                 for (int g2 = 0; g2 < 2; ++g2) {
                   const int grp = 2 * HALF + g2;
-                  const float sA = invA * (sQkvSc[8 + grp] * vSc);
-                  const float sB = invB * (sQkvSc[8 + grp] * vSc);
 #pragma unroll
                   for (int ii = 0; ii < 4; ++ii) {
-                    const int j = 4 * g2 + ii;
-                    float a0 = (float)acc[4 * j] * sA,     a1 = (float)acc[4 * j + 1] * sA;
-                    float b0 = (float)acc[4 * j + 2] * sB, b1 = (float)acc[4 * j + 3] * sB;
+                    const int j = 4 * g2 + ii, nb = 4 * grp + ii;
+                    const float2 sc2 = __ldg(reinterpret_cast<const float2*>(p.g_gin + 256 + 8 * nb + 2 * q));
+                    const float sA0 = invA * (sc2.x * vSc), sA1 = invA * (sc2.y * vSc), sB0 = invB * (sc2.x * vSc), sB1 = invB * (sc2.y * vSc);
+                    float a0 = (float)acc[4 * j] * sA0,     a1 = (float)acc[4 * j + 1] * sA1;
+                    float b0 = (float)acc[4 * j + 2] * sB0, b1 = (float)acc[4 * j + 3] * sB1;
                     a0 += __shfl_xor_sync(~0u, a0, 4); a0 += __shfl_xor_sync(~0u, a0, 8);
                     a1 += __shfl_xor_sync(~0u, a1, 4); a1 += __shfl_xor_sync(~0u, a1, 8);
                     b0 += __shfl_xor_sync(~0u, b0, 4); b0 += __shfl_xor_sync(~0u, b0, 8);
@@ -2308,15 +2299,15 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
 #pragma unroll
                 for (int g2 = 0; g2 < 2; ++g2) {
                   const int grp = 2 * HALF + g2;
-                  const float sA = invA * (sQkvSc[8 + grp] * vSc);
-                  const float sB = invB * (sQkvSc[8 + grp] * vSc);
                   uint32_t rg[4];
 #pragma unroll
                   for (int ii = 0; ii < 4; ++ii) {
-                    const int j = 4 * g2 + ii;
+                    const int j = 4 * g2 + ii, nb = 4 * grp + ii;
+                    const float2 sc2 = __ldg(reinterpret_cast<const float2*>(p.g_gin + 256 + 8 * nb + 2 * q));
+                    const float sA0 = invA * (sc2.x * vSc), sA1 = invA * (sc2.y * vSc), sB0 = invB * (sc2.x * vSc), sB1 = invB * (sc2.y * vSc);
                     uint16_t eA, eB;
-                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(eA) : "f"((float)acc[4 * j] * sA),     "f"((float)acc[4 * j + 1] * sA));
-                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(eB) : "f"((float)acc[4 * j + 2] * sB), "f"((float)acc[4 * j + 3] * sB));
+                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(eA) : "f"((float)acc[4 * j] * sA0),     "f"((float)acc[4 * j + 1] * sA1));
+                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(eB) : "f"((float)acc[4 * j + 2] * sB0), "f"((float)acc[4 * j + 3] * sB1));
                     rg[ii] = __byte_perm((uint32_t)eA, (uint32_t)eB, 0x5140u) & vMask;
                   }
                   const uint32_t c = (uint32_t)(32 * grp + lane);
@@ -3856,25 +3847,42 @@ inline QkvS8W qkvS8Weight(const half* dQkv, const half* dB) {
       dstPerm[k] = (int8_t)t[ch];
     }
   };
-  std::vector<uint8_t> packed(384 * 128 + 8 * 128 + 16 * 4, 0);
+  static const bool perRow = !(getenv("AF3_QKV8_PERROW") && atoi(getenv("AF3_QKV8_PERROW")) == 0);
+  std::vector<uint8_t> packed(384 * 128 + 8 * 128 + 388 * 4, 0);
   int8_t* pQkv = reinterpret_cast<int8_t*>(packed.data());
   int8_t* pB   = pQkv + 384 * 128;
   float*  pSc  = reinterpret_cast<float*>(packed.data() + 384 * 128 + 8 * 128);
-  for (int grp = 0; grp < 12; ++grp) {
-    double gmx = 0.0;
-    for (int r = 0; r < 32; ++r) {
-      const half* row = hQkv.data() + (size_t)(grp * 32 + r) * 128;
+  if (perRow) {
+    for (int n = 0; n < 384; ++n) {
+      double rmx = 0.0;
+      const half* row = hQkv.data() + (size_t)n * 128;
       for (int k = 0; k < 128; ++k) {
         const double av = std::fabs((double)__half2float(row[k]));
         if (!std::isfinite(av)) return made[key] = QkvS8W{};
-        if (av > gmx) gmx = av;
+        if (av > rmx) rmx = av;
       }
+      const double st = (rmx > 0.0) ? (rmx / 127.0) : 1.0;
+      pSc[n] = (rmx > 0.0) ? (float)st : 0.f;
+      if (rmx > 0.0) quantRowComp(row, st, pQkv + (size_t)n * 128);
     }
-    const double st = (gmx > 0.0) ? (gmx / 127.0) : 1.0;
-    pSc[grp] = (gmx > 0.0) ? (float)st : 0.f;
-    for (int r = 0; r < 32; ++r) {
-      const int n = grp * 32 + r;
-      if (gmx > 0.0) quantRowComp(hQkv.data() + (size_t)n * 128, st, pQkv + (size_t)n * 128);
+  } else {
+    for (int grp = 0; grp < 12; ++grp) {
+      double gmx = 0.0;
+      for (int r = 0; r < 32; ++r) {
+        const half* row = hQkv.data() + (size_t)(grp * 32 + r) * 128;
+        for (int k = 0; k < 128; ++k) {
+          const double av = std::fabs((double)__half2float(row[k]));
+          if (!std::isfinite(av)) return made[key] = QkvS8W{};
+          if (av > gmx) gmx = av;
+        }
+      }
+      const double st = (gmx > 0.0) ? (gmx / 127.0) : 1.0;
+      const float stF = (gmx > 0.0) ? (float)st : 0.f;
+      for (int r = 0; r < 32; ++r) {
+        const int n = grp * 32 + r;
+        pSc[n] = stF;
+        if (gmx > 0.0) quantRowComp(hQkv.data() + (size_t)n * 128, st, pQkv + (size_t)n * 128);
+      }
     }
   }
   for (int r = 0; r < 4; ++r) {
@@ -3886,7 +3894,7 @@ inline QkvS8W qkvS8Weight(const half* dQkv, const half* dB) {
       if (av > rmx) rmx = av;
     }
     const double st = (rmx > 0.0) ? (rmx / 127.0) : 1.0;
-    pSc[12 + r] = (rmx > 0.0) ? (float)st : 0.f;
+    pSc[384 + r] = (rmx > 0.0) ? (float)st : 0.f;
     if (rmx > 0.0) quantRowComp(row, st, pB + (size_t)r * 128);
   }
   uint8_t* dev = nullptr;
