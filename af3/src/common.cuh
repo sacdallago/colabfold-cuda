@@ -224,7 +224,7 @@ inline bool tomaRequested() { return TOMA_OPT; }
 inline bool allowToma() { return APPROX_MODE >= 2 && TOMA_OPT; }
 inline LF_TLS std::vector<uint8_t> TOMA_IFACE_MASK;
 inline bool tomaIfaceOn() {
-  static const bool v = !(getenv("AF3_TOMA_IFACE") && atoi(getenv("AF3_TOMA_IFACE")) == 0);
+  static const bool v = getenv("AF3_TOMA_IFACE") && atoi(getenv("AF3_TOMA_IFACE")) != 0;
   return v;
 }
 inline bool tomaIfaceKeep(int i) {
@@ -260,12 +260,11 @@ inline void buildTomaIfaceMask(const float* contact, const int* asymId, const fl
     const int ci = asymId[i];
     const float* row = contact + (size_t)i * n;
     for (int j = 0; j < n; ++j) {
+      if (seqMask && seqMask[j] <= 0.f) continue;
       if (asymId[j] != ci && row[j] > probThr) {
         TOMA_IFACE_MASK[i] = 1;
-        if (dil > 0) {
-          if (i > 0 && asymId[i - 1] == ci) TOMA_IFACE_MASK[i - 1] = 1;
-          if (i + 1 < n && asymId[i + 1] == ci) TOMA_IFACE_MASK[i + 1] = 1;
-        }
+        for (int d = 1; d <= dil && i - d >= 0 && asymId[i - d] == ci; ++d) TOMA_IFACE_MASK[i - d] = 1;
+        for (int d = 1; d <= dil && i + d < n && asymId[i + d] == ci; ++d) TOMA_IFACE_MASK[i + d] = 1;
         break;
       }
     }

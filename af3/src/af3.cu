@@ -1579,34 +1579,38 @@ static int foldMain(int argc, char** argv) {
     std::shared_future<ContactReady> contactFuture;
     matrixjson::WaitAll contactWait(contactFuture);     // (a pool task does not wait in its future's destructor - this does)
     bool contactAsyncStarted = false;
+    bool contactAsyncD2H = false;
     if (!sharded(t) && needContact) {
       size_t cPairs = 0;
       if (contactOnce && !M.flag("trunk.dialect.structuralTokens") && contactProbabilitiesAsync(t, contactAsyncBuf, cPairs)) {
-        contactAsyncStarted = true;
-        const bool wantMany = (out != "/dev/null") && (seedList.size() > 1 || samples > 1);
-        const int nTok = t.n;
-        const int* asymPtr = M.i(M.has("batch.outputAsymId") ? "batch.outputAsymId" : "batch.asymId");
-        const int* resPtr = M.i("batch.residueIndex");
-        const float* seqPtr = M.f("batch.seqMask");
-        auto contactTask = [cPairs, wantMany, nTok, asymPtr, resPtr, seqPtr]() {
-          CK(cudaEventSynchronize(contactAsyncBuf.ev));
-          ContactReady cr;
-          cr.contact.assign(contactAsyncBuf.pin, contactAsyncBuf.pin + cPairs);
-          if (wantMany && !cr.contact.empty()) {
-            cr.text = renderMatrix2(cr.contact, nTok);
-            const ptm::Layout L = ptm::layout(asymPtr, seqPtr, nTok);
-            const int nc = L.nc();
-            cr.maxContact.assign((size_t)nc * nc, -1);
-            for (int i = 0; i < nTok; ++i) for (int j = i + 1; j < nTok; ++j) {
-              int a = L.of[i], b = L.of[j];
-              if (a < 0 || b < 0 || (a == b && std::abs(resPtr[i] - resPtr[j]) <= 6)) continue;
-              double v = cr.contact[(size_t)i * nTok + j];
-              if (v > cr.maxContact[(size_t)a * nc + b]) cr.maxContact[(size_t)a * nc + b] = cr.maxContact[(size_t)b * nc + a] = v;
+        contactAsyncD2H = true;
+        if (out != "/dev/null") {
+          contactAsyncStarted = true;
+          const bool wantMany = seedList.size() > 1 || samples > 1;
+          const int nTok = t.n;
+          const int* asymPtr = M.i(M.has("batch.outputAsymId") ? "batch.outputAsymId" : "batch.asymId");
+          const int* resPtr = M.i("batch.residueIndex");
+          const float* seqPtr = M.f("batch.seqMask");
+          auto contactTask = [cPairs, wantMany, nTok, asymPtr, resPtr, seqPtr]() {
+            CK(cudaEventSynchronize(contactAsyncBuf.ev));
+            ContactReady cr;
+            cr.contact.assign(contactAsyncBuf.pin, contactAsyncBuf.pin + cPairs);
+            if (wantMany && !cr.contact.empty()) {
+              cr.text = renderMatrix2(cr.contact, nTok);
+              const ptm::Layout L = ptm::layout(asymPtr, seqPtr, nTok);
+              const int nc = L.nc();
+              cr.maxContact.assign((size_t)nc * nc, -1);
+              for (int i = 0; i < nTok; ++i) for (int j = i + 1; j < nTok; ++j) {
+                int a = L.of[i], b = L.of[j];
+                if (a < 0 || b < 0 || (a == b && std::abs(resPtr[i] - resPtr[j]) <= 6)) continue;
+                double v = cr.contact[(size_t)i * nTok + j];
+                if (v > cr.maxContact[(size_t)a * nc + b]) cr.maxContact[(size_t)a * nc + b] = cr.maxContact[(size_t)b * nc + a] = v;
+              }
             }
-          }
-          return cr;
-        };
-        contactFuture = ((HOST_GAP & 1) ? matrixjson::spawn(contactTask) : std::async(std::launch::async, contactTask)).share();   // (bit 1: a pool worker, not a new thread)
+            return cr;
+          };
+          contactFuture = ((HOST_GAP & 1) ? matrixjson::spawn(contactTask) : std::async(std::launch::async, contactTask)).share();   // (bit 1: a pool worker, not a new thread)
+        }
       } else {
         contact = contactProbabilities(t);
       }
@@ -1616,7 +1620,7 @@ static int foldMain(int argc, char** argv) {
       const int* ifaceAsym = M.i("batch.asymId");
       const float* ifaceSeq = M.has("batch.seqMask") ? M.f("batch.seqMask") : nullptr;
       if (lfmath::tomaHasMultiChain(ifaceAsym, ifaceSeq, t.n)) {
-        if (contactAsyncStarted) {
+        if (contactAsyncD2H) {
           CK(cudaEventSynchronize(contactAsyncBuf.ev));
           lfmath::buildTomaIfaceMask(contactAsyncBuf.pin, ifaceAsym, ifaceSeq, t.n);
         } else if (!contact.empty()) {
