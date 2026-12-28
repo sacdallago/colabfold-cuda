@@ -1609,6 +1609,19 @@ static int foldMain(int argc, char** argv) {
         contact = contactProbabilities(t);
       }
     }
+    lfmath::TOMA_IFACE_MASK.clear();
+    if (!sharded(t) && lfmath::allowToma() && lfmath::tomaIfaceOn() && M.has("batch.asymId")) {
+      const int* ifaceAsym = M.i("batch.asymId");
+      const float* ifaceSeq = M.has("batch.seqMask") ? M.f("batch.seqMask") : nullptr;
+      if (lfmath::tomaHasMultiChain(ifaceAsym, ifaceSeq, t.n)) {
+        if (contactAsyncStarted) {
+          CK(cudaEventSynchronize(contactAsyncBuf.ev));
+          lfmath::buildTomaIfaceMask(contactAsyncBuf.pin, ifaceAsym, ifaceSeq, t.n);
+        } else if (!contact.empty()) {
+          lfmath::buildTomaIfaceMask(contact.data(), ifaceAsym, ifaceSeq, t.n);
+        }
+      }
+    }
     std::shared_future<std::string> contactText;
     if (!contactAsyncStarted && contactOnce && (seedList.size() > 1 || samples > 1) && !contact.empty())
       contactText = std::async(std::launch::async, [&contact, n = t.n] { return renderMatrix2(contact, n); }).share();

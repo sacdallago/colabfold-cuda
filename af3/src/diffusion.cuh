@@ -6243,6 +6243,7 @@ inline void prepareAtomToma(DiffusionFold& f, const float* trunkSingle, float* t
     if (isRna && isRna[t]) return false;
     if (isMod && isMod[t]) return false;
     if (hasBond[t]) return false;
+    if (lfmath::tomaIfaceKeep(t)) return false;
     return true;
   };
 
@@ -7269,6 +7270,7 @@ inline bool prepareToma(DiffusionFold& f, int tomaSteps, bool enabled) {
     if (isDna && isDna[i]) return false;
     if (isRna && isRna[i]) return false;
     if (isMod && isMod[i]) return false;
+    if (lfmath::tomaIfaceKeep(i)) return false;
     return true;
   };
 

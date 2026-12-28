@@ -1126,6 +1126,7 @@ inline int confTomaPlan(int n) {
   const int* isMod = M.has("batch.isModified") ? M.i("batch.isModified") : nullptr;
   auto stdProt = [&](int i) -> bool {
     if (hSeq && (size_t)i < hSeqLen && !(hSeq[i] > 0.f)) return false;
+    if (lfmath::tomaIfaceKeep(i)) return false;
     return !(isLig && isLig[i]) && !(isDna && isDna[i]) && !(isRna && isRna[i]) && !(isMod && isMod[i]);
   };
   for (int i = 0; i < n;) {

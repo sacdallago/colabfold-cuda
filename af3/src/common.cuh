@@ -222,6 +222,46 @@ inline bool allowReducedWork() { return APPROX_MODE >= 3; }
 inline void setToma(bool on) { TOMA_OPT = on; }
 inline bool tomaRequested() { return TOMA_OPT; }
 inline bool allowToma() { return APPROX_MODE >= 2 && TOMA_OPT; }
+inline LF_TLS std::vector<uint8_t> TOMA_IFACE_MASK;
+inline bool tomaIfaceOn() {
+  static const bool v = !(getenv("AF3_TOMA_IFACE") && atoi(getenv("AF3_TOMA_IFACE")) == 0);
+  return v;
+}
+inline bool tomaIfaceKeep(int i) {
+  return tomaIfaceOn() && (size_t)i < TOMA_IFACE_MASK.size() && TOMA_IFACE_MASK[i] != 0;
+}
+inline bool tomaHasMultiChain(const int* asymId, const float* seqMask, int n) {
+  if (!asymId || n <= 1) return false;
+  int firstCh = -1;
+  for (int i = 0; i < n; ++i) {
+    if (seqMask && seqMask[i] <= 0.f) continue;
+    if (firstCh < 0) firstCh = asymId[i];
+    else if (asymId[i] != firstCh) return true;
+  }
+  return false;
+}
+inline void buildTomaIfaceMask(const float* contact, const int* asymId, const float* seqMask, int n, float probThr = 0.05f) {
+  TOMA_IFACE_MASK.clear();
+  if (!tomaIfaceOn() || !contact || !asymId || n <= 1) return;
+  TOMA_IFACE_MASK.assign((size_t)n, 0);
+  int kept = 0;
+  for (int i = 0; i < n; ++i) {
+    if (seqMask && seqMask[i] <= 0.f) continue;
+    const int ci = asymId[i];
+    const float* row = contact + (size_t)i * n;
+    for (int j = 0; j < n; ++j) {
+      if (asymId[j] != ci && row[j] > probThr) {
+        TOMA_IFACE_MASK[i] = 1;
+        if (i > 0 && asymId[i - 1] == ci) TOMA_IFACE_MASK[i - 1] = 1;
+        if (i + 1 < n && asymId[i + 1] == ci) TOMA_IFACE_MASK[i + 1] = 1;
+        break;
+      }
+    }
+  }
+  for (int i = 0; i < n; ++i) kept += TOMA_IFACE_MASK[i];
+  if (getenv("AF3_TOMA_IFACE_SAY")) fprintf(stderr, "toma iface: kept %d/%d tokens 1:1 (%.1f%% bulk mergeable)\n", kept, n, 100.0 * (n - kept) / n);
+}
+
 // (#405 / #1114: fine-sigma diffusion band for steps ending below AF3_ATOM_LATE_SIGMA (default 0.08 A on levels[step]):
 //  native FP8 atom attention and atom FFN (AF3_ATOM_FFN_LATE1A=1 default; =0 keeps all-step e4m3) switch back to f16)
 inline LF_TLS bool DIFF_LATE_1A = false;
