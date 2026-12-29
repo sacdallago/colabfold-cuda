@@ -1040,6 +1040,37 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     ahead.steps = -1; ahead.seeds.clear();
     if (!mine) rot = sampleFrames(steps, seeds);
   }
+  static const int dtCacheStart = getenv("AF3_DT_CACHE_START") ? atoi(getenv("AF3_DT_CACHE_START")) : 0;
+  static const int dtCacheSched = getenv("AF3_DT_CACHE_SCHED") ? atoi(getenv("AF3_DT_CACHE_SCHED")) : 0;
+  auto dtCacheModeForStep = [&](int step) -> int {
+    if (dtCacheSched == 1) return (step >= 161) ? (((step - 161) % 4 == 0) ? 1 : 2) : 0;
+    if (dtCacheSched == 2) {
+      if (step >= 160) return ((step - 160) % 4 == 0) ? 1 : 2;
+      if (step >= 120) return ((step - 120) % 2 == 0) ? 1 : 2;
+      return 0;
+    }
+    if (dtCacheSched == 3) {
+      if (step >= 161) return ((step - 161) % 4 == 0) ? 1 : 2;
+      if (step >= 140) return ((step - 140) % 3 == 0) ? 1 : 2;
+      if (step >= 100) return ((step - 100) % 2 == 0) ? 1 : 2;
+      return 0;
+    }
+    return (dtCacheStart > 0 && step >= dtCacheStart) ? (((step - dtCacheStart) & 1) == 0 ? 1 : 2) : 0;
+  };
+  const bool dtCacheOn = (dtCacheSched >= 1 && dtCacheSched <= 3) || (dtCacheStart > 0);
+  if (dtCacheOn) {
+    for (int step = 1; step <= steps; ++step) {
+      if (dtCacheModeForStep(step) == 2) {
+        for (int k = 0; k < ns; ++k) {
+          float* r = rot.data() + ((size_t)(step - 1) * ns + k) * 12;
+          r[0] = 1.f; r[1] = 0.f; r[2] = 0.f;
+          r[3] = 0.f; r[4] = 1.f; r[5] = 0.f;
+          r[6] = 0.f; r[7] = 0.f; r[8] = 1.f;
+          r[9] = 0.f; r[10] = 0.f; r[11] = 0.f;
+        }
+      }
+    }
+  }
   float* dX = scratch<float>("sample.x", all3);
   uint64_t* dSeeds = scratch<uint64_t>("sample.seeds", ns);
   CK(cudaMemcpyAsync(dSeeds, seeds.data(), ns * 8, cudaMemcpyHostToDevice, STREAM));
@@ -1059,7 +1090,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   //  switches #405 FP8 atom attention and atom FFN (AF3_ATOM_FFN_LATE1A=1 default; =0 off) back to f16 (160+40 on default
   //  geometric T=200: levels[160]=0.0844 A, levels[161]=0.0792 A, 3 captures; Fable 12/12 bond SDs <=0.81%; non-default
   //  --schedule=karras is untested for bonds at 0.08 A). Always reset on exit.)
-  struct Late1AReset { ~Late1AReset() { lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = false; lfmath::DIFF_QKVG8_WIN = false; TOMA_ACTIVE = false; ATOM_TOMA_ACTIVE = false; } } late1AReset;
+  struct Late1AReset { ~Late1AReset() { lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = false; lfmath::DIFF_QKVG8_WIN = false; TOMA_ACTIVE = false; ATOM_TOMA_ACTIVE = false; DT_CACHE_MODE = 0; } } late1AReset;
   static const double lateSigma = getenv("AF3_ATOM_LATE_SIGMA") ? atof(getenv("AF3_ATOM_LATE_SIGMA")) : 0.08;
   const bool lateEligible = lateSigma > 0.0 && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
                             ((fp8TriHopper() && (atomAttE8Env() || affn90::atomFfnLate1AOn())) ||
@@ -1156,7 +1187,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   }
 #if CUDART_VERSION >= 12040
   static const bool diffLoopOn = !(getenv("AF3_DIFF_LOOP") && !atoi(getenv("AF3_DIFF_LOOP")));
-  const bool loopPath = diffLoopOn && dfOpt && GRAPHS && !STAGES && !FRAME_HOOK && opt.motifSlots.empty() &&
+  const bool loopPath = !dtCacheOn && diffLoopOn && dfOpt && GRAPHS && !STAGES && !FRAME_HOOK && opt.motifSlots.empty() &&
                         !realign && !opt.multistep && steps >= 2 && monoLate;
   // (a body of the loop takes `unroll` steps; the conditioning products are made a body's levels at a time - preGFill -
   // so the precompute, which onLevels can start, is told before it)
@@ -1757,21 +1788,27 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     return positions;
   }
 #endif
+  static const int dtOdeFull = getenv("AF3_DT_ODE_FULL") ? atoi(getenv("AF3_DT_ODE_FULL")) : 0;
+  const float* dLast = nullptr;
   for (int step = 1; step <= steps; ++step) {
     lfmath::DIFF_LATE_1A = isLate(step);
     lfmath::DTRIM_LATE = step >= trimCut;
     lfmath::DIFF_QKVG8_WIN = isQkWin(step);
     TOMA_ACTIVE = isToma(step);
     ATOM_TOMA_ACTIVE = isAtomToma(step);
+    DT_CACHE_MODE = dtCacheOn ? dtCacheModeForStep(step) : 0;
     if (dTomaTrace) tomaTraceStepK<<<1, 1, 0, STREAM>>>(nullptr, step - 1, dTomaTrace, dTomaNm, traceModeId(), TOMA_ACTIVE ? dfOpt->toma.nm : (dfOpt ? dfOpt->n : 0), steps);
     double previous = levels[step - 1], level = levels[step], tHat = tHats[step - 1];
     // Zero nominal churn stays zero after tHat is rounded to float32.
     double injected = (level > gammaMin && gamma0 != 0)
         ? noiseScale * std::sqrt(std::max(0.0, tHat * tHat - previous * previous)) : 0.0;
     centroidAugmentNoise(dX, dNoisy, dMask, dC, dRot + (size_t)(step - 1) * ns * 12, dSeeds, ns, (uint32_t)step, (float)injected, atoms);
-    const float* d = denoiseFn(dNoisy, (float)tHat, dLevels + step - 1);
+    const bool odeFullSkip = (dtOdeFull > 0) && (DT_CACHE_MODE == 2) && (injected == 0.0) && (dLast != nullptr);
+    const float* d = odeFullSkip ? dLast : denoiseFn(dNoisy, (float)tHat, dLevels + step - 1);
+    if (!odeFullSkip) dLast = d;
     TOMA_ACTIVE = false;
     ATOM_TOMA_ACTIVE = false;
+    DT_CACHE_MODE = 0;
     if (step == 1 && STAGES) { CK(cudaStreamSynchronize(STREAM)); STAGE_MS.clear(); }
     if (!opt.motifSlots.empty() && tHat > opt.motifUntil) d = inpaintMotif(d, opt, atoms);
     if (FRAME_HOOK) FRAME_HOOK(d, step, steps);

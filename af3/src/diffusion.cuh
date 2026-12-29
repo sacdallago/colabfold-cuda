@@ -682,6 +682,7 @@ __device__ __align__(16) unsigned long long LF_DT_OFF[2];
 struct DtLastRes { const half* y; const half* g; int ld; int period; bool pending; const __nv_bfloat16* act16; bool actF16; };
 inline LF_TLS DtLastRes DT_LAST_RES{};
 inline LF_TLS bool DT_DEFER_LAST = false;
+inline LF_TLS int DT_CACHE_MODE = 0;   // AF3_DT_CACHE_START: 0=off, 1=save a_in + run DT + store delta, 2=skip DT + act += delta
 inline LF_TLS __nv_bfloat16* DT_ACT_BF16 = nullptr;
 inline LF_TLS bool DT_ACT_F16 = false;
 inline LF_TLS bool DT_ACT16_WANT = false;
@@ -6185,6 +6186,14 @@ struct DiffusionFold {
   AtomTomaPlan atoma{};
   cudaGraphExec_t graph = nullptr; const float* graphInput = nullptr; int calls = 0, graphNs = 0; bool graphLate1A = false, graphTrimLate = false, graphToma = false, graphAtoma = false, graphQkWin = false, eagerQkWin = false;
   const float* eagerInput = nullptr; int eagerNs = 0; bool eagerLate1A = false, eagerTrimLate = false, eagerToma = false, eagerAtoma = false;   // the shape the last eager (allocating) call ran at
+  struct DtGraphSlot {
+    cudaGraphExec_t graph = nullptr;
+    const float *graphInput = nullptr, *eagerInput = nullptr;
+    int graphNs = 0, eagerNs = 0;
+    bool graphLate1A = false, graphTrimLate = false, graphToma = false, graphAtoma = false, graphQkWin = false;
+    bool eagerLate1A = false, eagerTrimLate = false, eagerToma = false, eagerAtoma = false, eagerQkWin = false;
+    bool eagerRan = false;
+  } graphDt[3];
   // every step's single conditioning and its embedding projection, computed in one batch before
   // sampling (precomputeConditioning) - a step only copies its slices in
   std::vector<float> preLevels; float *preSingle = nullptr, *preSnProj = nullptr; bool usePre = false;
@@ -7817,7 +7826,7 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   const bool tomaRun = TOMA_ACTIVE && f.toma.ready && DIFF_HALF && !tok && !needTap && perToken == 768;
   const bool atomaRun = ATOM_TOMA_ACTIVE && f.atoma.ready && !tok && !needTap;
   // (only in the captured step: the eager first one times its GEMM kernels, alone on the card)
-  const bool sideOk = !tomaRun && !atomaRun && sideForCapture(forkOn != 0 && DIFF_HALF && !tok && !needTap && sh::DLO < 0);
+  const bool sideOk = (DT_CACHE_MODE != 2) && !tomaRun && !atomaRun && sideForCapture(forkOn != 0 && DIFF_HALF && !tok && !needTap && sh::DLO < 0);
   const bool fork = (forkOn & 1) && sideOk;
   DT_FORK = (forkOn & 2) && sideOk;
   if (fork) {
@@ -7830,12 +7839,12 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   }
   static const bool agg16On = !(getenv("AF3_AGG16") && !atoi(getenv("AF3_AGG16")));
   ENC_ACT16 = nullptr; ENC_ACT16_N = 0; ENC_ACT16_IS_F16 = false;
-  ENC_ACT16_ARM = !tomaRun && agg16On && DT_ACT16_WANT && !needTap && !tok && DIFF_HALF && diffActBf16On() && NS == 5 && perToken == 768 &&
+  ENC_ACT16_ARM = (DT_CACHE_MODE == 0) && !tomaRun && agg16On && DT_ACT16_WANT && !needTap && !tok && DIFF_HALF && diffActBf16On() && NS == 5 && perToken == 768 &&
                   n >= actBf16MinN() && n <= 65535 && dec16On();
   ENC_ACT16_F16_ARM = ENC_ACT16_ARM && DT_ACT16_F16_WANT && actF16On() && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
   static const bool aggLnOn = !(getenv("AF3_AGGLN") && !atoi(getenv("AF3_AGGLN")));
   DT_LN_BY_AGG = false; DT_LN_USED = DtLnPlan{};
-  ENC_ACT32_SKIP_ARM = ENC_ACT16_ARM && dec16 && !needActTap;
+  ENC_ACT32_SKIP_ARM = (DT_CACHE_MODE == 0) && ENC_ACT16_ARM && dec16 && !needActTap;
   ENC_ACT32_SKIPPED = false;
   ENC_AGG_LN = (ENC_ACT16_ARM && aggLnOn && DT_LN_CAPTURE && DT_LN_PLAN.valid && DT_PRE_ON && DT_PRE_GN &&
                 DT_LN_PLAN.scale == DT_PRE_GN) ? aggLnLaunch : nullptr;
@@ -7859,7 +7868,16 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
     copyAddBroadcastK<<<blocks((np & 3) == 0 ? (rp >> 2) : rp), 256, 0, STREAM>>>(f.enc.tokenAct, snProj, act, np, rp);
   }
   dtap("transformer.act", act, rp);
-  DT_LAST_RES = {}; DT_DEFER_LAST = dec16;
+  DT_LAST_RES = {}; DT_DEFER_LAST = (DT_CACHE_MODE == 0) && dec16;
+  float* dtCacheIn = nullptr;
+  float* dtCacheDelta = nullptr;
+  if (DT_CACHE_MODE == 1) {
+    dtCacheIn = scratch<float>("dt.cacheIn", rp);
+    dtCacheDelta = scratch<float>("dt.cacheDelta", rp);
+    CK(cudaMemcpyAsync(dtCacheIn, act, rp * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
+  } else if (DT_CACHE_MODE == 2) {
+    dtCacheDelta = scratch<float>("dt.cacheDelta", rp);
+  }
   float* tomaActM = nullptr;
   float* tomaActM0 = nullptr;
   if (tomaRun) {
@@ -7913,9 +7931,16 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
     DT_ACT16_WANT = savedWant16; DT_ACT16_F16_WANT = savedWantF16;
     DT_LN_PLAN = savedLnPlan;
     DT_PRE_ON = savedPre;
+  } else if (DT_CACHE_MODE == 2) {
+    addK<<<blocks(rp), 256, 0, STREAM>>>(act, dtCacheDelta, rp);
   } else {
     if (DIFF_HALF) diffusionTransformer<half>(act, cond.single, f.seqMask, n);
     else diffusionTransformer<float>(act, cond.single, f.seqMask, n);
+    if (DT_CACHE_MODE == 1) {
+      CK(cudaMemcpyAsync(dtCacheDelta, act, rp * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
+      const float neg1 = -1.f;
+      CB(cublasSaxpy(H, (int)rp, &neg1, dtCacheIn, 1, dtCacheDelta, 1));
+    }
   }
   DT_DEFER_LAST = false;
   DT_PHASE = 0; DT_FORK = false;
@@ -8050,6 +8075,27 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
   // size's capture died asking for dn.scaled)
   // The graph captures packed weight pointers and trim arguments. Their phase can change before the atom phase.
   const bool late1A = lfmath::DIFF_LATE_1A, trimLate = lfmath::DTRIM_LATE, tomaNow = TOMA_ACTIVE && f.toma.ready, atomaNow = ATOM_TOMA_ACTIVE && f.atoma.ready;
+  if (DT_CACHE_MODE > 0) {
+    auto& gs = f.graphDt[DT_CACHE_MODE];
+    const bool newShape = !gs.eagerRan || positionsNoisy != gs.eagerInput || NS != gs.eagerNs || late1A != gs.eagerLate1A || trimLate != gs.eagerTrimLate || tomaNow != gs.eagerToma || atomaNow != gs.eagerAtoma || lfmath::DIFF_QKVG8_WIN != gs.eagerQkWin;
+    const bool needGraph = !gs.graph || positionsNoisy != gs.graphInput || NS != gs.graphNs || late1A != gs.graphLate1A || trimLate != gs.graphTrimLate || tomaNow != gs.graphToma || atomaNow != gs.graphAtoma || lfmath::DIFF_QKVG8_WIN != gs.graphQkWin;
+    if (!GRAPHS || STAGES || f.calls++ == 0 || (newShape && needGraph)) {
+      gs.eagerRan = true; gs.eagerInput = positionsNoisy; gs.eagerNs = NS; gs.eagerLate1A = late1A; gs.eagerTrimLate = trimLate; gs.eagerToma = tomaNow; gs.eagerAtoma = atomaNow; gs.eagerQkWin = lfmath::DIFF_QKVG8_WIN;
+      return denoiseCore(f, positionsNoisy, noiseLevel);
+    }
+    if (needGraph) {
+      if (gs.graph) CK(cudaGraphExecDestroy(gs.graph));
+      cudaGraph_t g;
+      CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
+      denoiseCore(f, positionsNoisy, noiseLevel);
+      CK(cudaStreamEndCapture(STREAM, &g));
+      CK(cudaGraphInstantiate(&gs.graph, g, 0));
+      CK(cudaGraphDestroy(g));
+      gs.graphInput = positionsNoisy; gs.graphNs = NS; gs.graphLate1A = late1A; gs.graphTrimLate = trimLate; gs.graphToma = tomaNow; gs.graphAtoma = atomaNow; gs.graphQkWin = lfmath::DIFF_QKVG8_WIN;
+    }
+    CK(cudaGraphLaunch(gs.graph, STREAM));
+    return scratch<float>("dn.out", (size_t)f.n * (int)M.meta("batch.dense") * 3 * NS);
+  }
   const bool newShape = positionsNoisy != f.eagerInput || NS != f.eagerNs || late1A != f.eagerLate1A || trimLate != f.eagerTrimLate || tomaNow != f.eagerToma || atomaNow != f.eagerAtoma || lfmath::DIFF_QKVG8_WIN != f.eagerQkWin;
   const bool needGraph = !f.graph || positionsNoisy != f.graphInput || NS != f.graphNs || late1A != f.graphLate1A || trimLate != f.graphTrimLate || tomaNow != f.graphToma || atomaNow != f.graphAtoma || lfmath::DIFF_QKVG8_WIN != f.graphQkWin;
   if (!GRAPHS || STAGES || f.calls++ == 0 || (newShape && needGraph)) {
