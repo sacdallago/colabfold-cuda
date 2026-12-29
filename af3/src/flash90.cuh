@@ -11384,6 +11384,11 @@ inline bool sp16WillRun(const Params& p, int mode) {
   ps.bHint = (uint8_t)(biasHintMode() & 1);
   return flFrozen16(ps, true);
 }
+inline bool seer16FrozenOk(const Params& p) {
+  Params ps = p;
+  ps.bHint = (uint8_t)(biasHintMode() & 1);
+  return flFrozen16(ps, true, true);
+}
 inline void launchSpSel(const Params& pIn, const void* qPtr, const void* kPtr, int qLayout, int kStrideInfo, bool is8) {
   constexpr size_t SEL_SMEM = 65536 + 9216;
   const int spTiles = (pIn.n + BQ - 1) / BQ;
@@ -13460,7 +13465,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               }
               if (!spRan16 && SEER16_PASS && seerReady && pvHaccMode16 == 3 && lfmath::allowApprox2() && p.nk == 0 &&
                   at == 0 && r == rows && rows == (size_t)n && heads == 4 && D == 32 &&
-                  n >= seerMinN() && n <= seer::MAX_N && flFrozen16(p, true, true)) {
+                  n >= seerMinN() && n <= seer::MAX_N && seer16FrozenOk(p)) {
                 uint32_t* sp = spBufDev();
                 seer::launchSelector(biasUse, p.biasT, n, stride, heads, sp, STREAM);
                 p.qBias = reinterpret_cast<const float*>(sp);
@@ -13490,7 +13495,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               }
               if (!spRan16_3 && SEER16_PASS && seerReady && pvHaccMode16 == 3 && lfmath::allowApprox2() && p.nk == 0 &&
                   at == 0 && r == rows && rows == (size_t)n && heads == 4 && D == 32 &&
-                  n >= seerMinN() && n <= seer::MAX_N && flFrozen16(p, true, true)) {
+                  n >= seerMinN() && n <= seer::MAX_N && seer16FrozenOk(p)) {
                 uint32_t* sp = spBufDev();
                 seer::launchSelector(biasUse, p.biasT, n, stride, heads, sp, STREAM);
                 p.qBias = reinterpret_cast<const float*>(sp);
