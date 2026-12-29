@@ -683,6 +683,7 @@ struct DtLastRes { const half* y; const half* g; int ld; int period; bool pendin
 inline LF_TLS DtLastRes DT_LAST_RES{};
 inline LF_TLS bool DT_DEFER_LAST = false;
 inline LF_TLS int DT_CACHE_MODE = 0;   // AF3_DT_CACHE_START: 0=off, 1=save a_in + run DT + store delta, 2=skip DT + act += delta
+inline LF_TLS size_t DT_CACHE_VALID_RP = 0; // rp written by last non-ToMA DT_CACHE_MODE==1 step in this fold
 inline LF_TLS __nv_bfloat16* DT_ACT_BF16 = nullptr;
 inline LF_TLS bool DT_ACT_F16 = false;
 inline LF_TLS bool DT_ACT16_WANT = false;
@@ -7871,13 +7872,16 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   DT_LAST_RES = {}; DT_DEFER_LAST = (DT_CACHE_MODE == 0) && dec16;
   float* dtCacheIn = nullptr;
   float* dtCacheDelta = nullptr;
-  if (DT_CACHE_MODE == 1) {
+  const bool dtCacheSave = (DT_CACHE_MODE == 1) && !tomaRun;
+  const bool dtCacheReuse = (DT_CACHE_MODE == 2) && !tomaRun && (DT_CACHE_VALID_RP == rp);
+  if (dtCacheSave) {
     dtCacheIn = scratch<float>("dt.cacheIn", rp);
     dtCacheDelta = scratch<float>("dt.cacheDelta", rp);
     CK(cudaMemcpyAsync(dtCacheIn, act, rp * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
-  } else if (DT_CACHE_MODE == 2) {
+  } else if (dtCacheReuse) {
     dtCacheDelta = scratch<float>("dt.cacheDelta", rp);
   }
+  if (tomaRun) DT_CACHE_VALID_RP = 0;
   float* tomaActM = nullptr;
   float* tomaActM0 = nullptr;
   if (tomaRun) {
@@ -7931,15 +7935,16 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
     DT_ACT16_WANT = savedWant16; DT_ACT16_F16_WANT = savedWantF16;
     DT_LN_PLAN = savedLnPlan;
     DT_PRE_ON = savedPre;
-  } else if (DT_CACHE_MODE == 2) {
+  } else if (dtCacheReuse) {
     addK<<<blocks(rp), 256, 0, STREAM>>>(act, dtCacheDelta, rp);
   } else {
     if (DIFF_HALF) diffusionTransformer<half>(act, cond.single, f.seqMask, n);
     else diffusionTransformer<float>(act, cond.single, f.seqMask, n);
-    if (DT_CACHE_MODE == 1) {
+    if (dtCacheSave) {
       CK(cudaMemcpyAsync(dtCacheDelta, act, rp * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
       const float neg1 = -1.f;
       CB(cublasSaxpy(H, (int)rp, &neg1, dtCacheIn, 1, dtCacheDelta, 1));
+      DT_CACHE_VALID_RP = rp;
     }
   }
   DT_DEFER_LAST = false;

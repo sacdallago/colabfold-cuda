@@ -1040,43 +1040,10 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     ahead.steps = -1; ahead.seeds.clear();
     if (!mine) rot = sampleFrames(steps, seeds);
   }
-  static const int dtCacheStart = getenv("AF3_DT_CACHE_START") ? atoi(getenv("AF3_DT_CACHE_START")) : 0;
-  static const int dtCacheSched = getenv("AF3_DT_CACHE_SCHED") ? atoi(getenv("AF3_DT_CACHE_SCHED")) : 0;
-  auto dtCacheModeForStep = [&](int step) -> int {
-    if (dtCacheSched == 1) return (step >= 161) ? (((step - 161) % 4 == 0) ? 1 : 2) : 0;
-    if (dtCacheSched == 2) {
-      if (step >= 160) return ((step - 160) % 4 == 0) ? 1 : 2;
-      if (step >= 120) return ((step - 120) % 2 == 0) ? 1 : 2;
-      return 0;
-    }
-    if (dtCacheSched == 3) {
-      if (step >= 161) return ((step - 161) % 4 == 0) ? 1 : 2;
-      if (step >= 140) return ((step - 140) % 3 == 0) ? 1 : 2;
-      if (step >= 100) return ((step - 100) % 2 == 0) ? 1 : 2;
-      return 0;
-    }
-    return (dtCacheStart > 0 && step >= dtCacheStart) ? (((step - dtCacheStart) & 1) == 0 ? 1 : 2) : 0;
-  };
-  const bool dtCacheOn = lfmath::allowReducedWork() && ((dtCacheSched >= 1 && dtCacheSched <= 3) || (dtCacheStart > 0));
-  if (dtCacheOn) {
-    for (int step = 1; step <= steps; ++step) {
-      if (dtCacheModeForStep(step) == 2) {
-        for (int k = 0; k < ns; ++k) {
-          float* r = rot.data() + ((size_t)(step - 1) * ns + k) * 12;
-          r[0] = 1.f; r[1] = 0.f; r[2] = 0.f;
-          r[3] = 0.f; r[4] = 1.f; r[5] = 0.f;
-          r[6] = 0.f; r[7] = 0.f; r[8] = 1.f;
-          r[9] = 0.f; r[10] = 0.f; r[11] = 0.f;
-        }
-      }
-    }
-  }
   float* dX = scratch<float>("sample.x", all3);
   uint64_t* dSeeds = scratch<uint64_t>("sample.seeds", ns);
   CK(cudaMemcpyAsync(dSeeds, seeds.data(), ns * 8, cudaMemcpyHostToDevice, STREAM));
   initialNoiseK<<<blocks(all3), 256, 0, STREAM>>>(dX, n3, dSeeds, (float)levels[0], all3);
-  float* dRot = scratch<float>("sample.rot", rot.size());
-  CK(cudaMemcpyAsync(dRot, rot.data(), rot.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
   float* dMask = scratch<float>("sample.mask", atoms);
   CK(cudaMemcpyAsync(dMask, mask.data(), atoms * sizeof(float), cudaMemcpyHostToDevice, STREAM));
   float* dNoisy = scratch<float>("sample.noisy", all3); float* dC = scratch<float>("sample.centroid", 3 * ns);
@@ -1090,7 +1057,8 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   //  switches #405 FP8 atom attention and atom FFN (AF3_ATOM_FFN_LATE1A=1 default; =0 off) back to f16 (160+40 on default
   //  geometric T=200: levels[160]=0.0844 A, levels[161]=0.0792 A, 3 captures; Fable 12/12 bond SDs <=0.81%; non-default
   //  --schedule=karras is untested for bonds at 0.08 A). Always reset on exit.)
-  struct Late1AReset { ~Late1AReset() { lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = false; lfmath::DIFF_QKVG8_WIN = false; TOMA_ACTIVE = false; ATOM_TOMA_ACTIVE = false; DT_CACHE_MODE = 0; } } late1AReset;
+  struct Late1AReset { ~Late1AReset() { lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = false; lfmath::DIFF_QKVG8_WIN = false; TOMA_ACTIVE = false; ATOM_TOMA_ACTIVE = false; DT_CACHE_MODE = 0; DT_CACHE_VALID_RP = 0; } } late1AReset;
+  DT_CACHE_VALID_RP = 0;
   static const double lateSigma = getenv("AF3_ATOM_LATE_SIGMA") ? atof(getenv("AF3_ATOM_LATE_SIGMA")) : 0.08;
   const bool lateEligible = lateSigma > 0.0 && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
                             ((fp8TriHopper() && (atomAttE8Env() || affn90::atomFfnLate1AOn())) ||
@@ -1122,6 +1090,53 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   }
   const bool tomaReady = dfOpt && dfOpt->toma.ready && tomaCut > 1;
   auto isToma = [&](int step) -> bool { return tomaReady && step < tomaCut; };
+  static const int dtCacheStart = getenv("AF3_DT_CACHE_START") ? atoi(getenv("AF3_DT_CACHE_START")) : 0;
+  static const int dtCacheSched = getenv("AF3_DT_CACHE_SCHED") ? atoi(getenv("AF3_DT_CACHE_SCHED")) : 0;
+  const int dtMinStep = tomaReady ? tomaCut : 1;
+  auto dtCacheModeForStep = [&](int step) -> int {
+    if (isToma(step)) return 0;
+    if (dtCacheSched == 1) {
+      const int s0 = std::max(161, dtMinStep);
+      return (step >= s0) ? (((step - s0) % 4 == 0) ? 1 : 2) : 0;
+    }
+    if (dtCacheSched == 2) {
+      const int s160 = std::max(160, dtMinStep);
+      if (step >= s160) return ((step - s160) % 4 == 0) ? 1 : 2;
+      const int s120 = std::max(120, dtMinStep);
+      if (step >= s120) return ((step - s120) % 2 == 0) ? 1 : 2;
+      return 0;
+    }
+    if (dtCacheSched == 3) {
+      const int s161 = std::max(161, dtMinStep);
+      if (step >= s161) return ((step - s161) % 4 == 0) ? 1 : 2;
+      const int s140 = std::max(140, dtMinStep);
+      if (step >= s140) return ((step - s140) % 3 == 0) ? 1 : 2;
+      const int s100 = std::max(100, dtMinStep);
+      if (step >= s100) return ((step - s100) % 2 == 0) ? 1 : 2;
+      return 0;
+    }
+    if (dtCacheStart > 0) {
+      const int s0 = std::max(dtCacheStart, dtMinStep);
+      return (step >= s0) ? (((step - s0) & 1) == 0 ? 1 : 2) : 0;
+    }
+    return 0;
+  };
+  const bool dtCacheOn = lfmath::allowReducedWork() && ((dtCacheSched >= 1 && dtCacheSched <= 3) || (dtCacheStart > 0));
+  if (dtCacheOn) {
+    for (int step = 1; step <= steps; ++step) {
+      if (dtCacheModeForStep(step) == 2) {
+        for (int k = 0; k < ns; ++k) {
+          float* r = rot.data() + ((size_t)(step - 1) * ns + k) * 12;
+          r[0] = 1.f; r[1] = 0.f; r[2] = 0.f;
+          r[3] = 0.f; r[4] = 1.f; r[5] = 0.f;
+          r[6] = 0.f; r[7] = 0.f; r[8] = 1.f;
+          r[9] = 0.f; r[10] = 0.f; r[11] = 0.f;
+        }
+      }
+    }
+  }
+  float* dRot = scratch<float>("sample.rot", rot.size());
+  CK(cudaMemcpyAsync(dRot, rot.data(), rot.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
   // Independent Atom-ToMA step cut on levels[step-1] >= atom_toma::sigma() (does NOT assume ToMA is active or shares sigma).
   int atomTomaCut = 1;
   bool monoAtomToma = true;
