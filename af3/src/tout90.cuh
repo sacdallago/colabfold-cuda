@@ -1726,6 +1726,9 @@ struct ParamsTG {
   bool q8_16 = false;              // (#1122 BIO-RAT Q8E4: store pre-scaled 16a2 Q in E4M3, decoded to FP16 in flash90)
   uint8_t kvrnd8 = 0;              // (#1163: 8a2 QKV8 analytic scaled truncation: 0=off, 1=q1k2v0, 2=q1k2v1, 3=q1k1v1)
   unsigned* pvOvf = nullptr;
+  half* seerQ = nullptr;
+  half* seerK = nullptr;
+  int seerT = 0;
   // (#1223b Stage 2: fused XOR4/XOR8 4:1 K/V store for regular interior tiles)
   const int* tkTileSlot = nullptr;
   uint8_t* tkKvDst = nullptr;
@@ -3323,6 +3326,7 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
               }
               asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
             }
+            if (p.seerQ && !isEdge) { seer::emitQ8(Ys, p.seerQ, i, j0, p.L, p.seerT, tid & 127, pkQ); barSync(1 + wg); }
             return;
           }
         }
@@ -3405,6 +3409,8 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
             asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
           }
         }
+        if (p.seerQ && !K8 && blk == 0 && !isEdge) { seer::emitQ16(Ys, p.seerQ, i, j0, p.L, p.seerT, tid & 127, p.qPk, qh ? 1.f : 0.2550339f); barSync(1 + wg); }
+        if (p.seerK && !K8 && blk == 1 && !b32k && !isEdge) { seer::emitK16(Ys, p.seerK, i, j0, p.L, p.seerT, tid & 127, false); barSync(1 + wg); }
         if (b32k) {
           if (!skipOld16) {
             barSync(1 + wg);
@@ -3489,6 +3495,7 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
               asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
             }
             if (p.lmKvDst) { fl90::lm64EmitBlk32K(Ys, p.lmKvDst, i, j0 / 64, p.L, p.lmRg4, blk == 2 ? 1 : 0, tid & 127); barSync(1 + wg); }
+            if (p.seerK && blk == 1 && !isEdge) { seer::emitK16(Ys, p.seerK, i, j0, p.L, p.seerT, tid & 127, true); barSync(1 + wg); }
           }
         }
       };
@@ -4849,7 +4856,9 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   static const int pv8_e = getenv("AF3_PV8") ? atoi(getenv("AF3_PV8")) : 5;
   const bool whole721 = (FUSE_GIN.k8 && FUSE_GIN.q8 && pv8_e >= 3 && fl90::edgeV8T(L) && fl90::pvHaccPlan(L, 4, 32, true, true).mode == 3) ||
                         (!FUSE_GIN.k8 && !FUSE_GIN.q8 && fl90::edgeB32(L) && fl90::pvHaccPlan(L, 4, 32, false, false).mode == 3);   // (#721, as in runGateGin)
-  const bool useEdge = (PROD_P8.mode == 0) && ((L % 64) >= 1 && (L % 64) <= 16) && !(pv8_e >= 3 && FUSE_GIN.k8 && FUSE_GIN.q8 && fl90::flS8_400(L)) && !whole721;
+  const bool wantSeerWhole = fl90::SEER16_PASS && !FUSE_GIN.k8 && !FUSE_GIN.q8 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+                             lfmath::allowApprox2() && FUSE_GIN.heads == 4 && L >= fl90::seerMinN() && L <= seer::MAX_N;
+  const bool useEdge = (PROD_P8.mode == 0) && ((L % 64) >= 1 && (L % 64) <= 16) && !(pv8_e >= 3 && FUSE_GIN.k8 && FUSE_GIN.q8 && fl90::flS8_400(L)) && !whole721 && !wantSeerWhole;
   ParamsTG p{};
   p.dAmax = PROD_P8.dAmax;
   p.dEpsScaled = PROD_P8.dEpsScaled;
@@ -5036,6 +5045,12 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   static const bool neEnv = !(getenv("AF3_TG_NE") && !atoi(getenv("AF3_TG_NE")));   // (AF3_TG_NE=0: the generic kernel always)
   const bool ne = neEnv && p.edgeTiles == 0 && p.bodyTiles == p.tiles;
   const int tgH = (lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !((FUSE_GIN.k8 && FUSE_GIN.q8) && p.v8t && !p.v8only)) ? tgHaccEnv() : 0;
+  fl90::SEER_READY = false;
+  if (wantSeerWhole && !useEdge && tgH > 0 && lm == 3 && !p.tkTileSlot) {
+    auto& sm = seer::metaDev();
+    p.seerQ = sm.qMean; p.seerK = sm.kMean; p.seerT = (L + 63) / 64;
+    fl90::SEER_READY = true;
+  }
   if (!FUSE_GIN.k8 && !FUSE_GIN.q8 && lm == 3 && tgH > 0 && p.qhs > 0.f && FUSE_GIN.heads == 4 && fl90::q8On16(L)) {
     if (p.qPk && !useEdge) {
       p.mo8 = tc5a::map4(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_GIN.out, { 32, (uint64_t)L, (uint64_t)L, 4 },

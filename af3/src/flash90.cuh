@@ -8,6 +8,238 @@
 // f16 pairs - which ARE the A fragments of O += P V (m64n32k16, V N-major as TMA laid it, the instruction's transposed B) and of the
 // row sum (m64n8k16 against ones). One more warp issues the loads through a ring of NST stages (the bias tile, R K tiles, R V tiles).
 #pragma once
+
+// Fixed-Top-K Tile-Mean SeerAttention 16-bit Sparse TriAttn (AF3_SEER_TRIA16, default 0 = C344 mode-2 unchanged).
+// Scores 64-key tiles by S = dot(q_mean, k_mean) + b_max (q_mean pre-scaled by log2(e)/sqrt(32)),
+// keeps fixed top-K (AF3_SEER_K, default 6) + diagonal (AF3_SEER_DIAG, default 7) + tail, ZERO box fallback.
+#include <cuda_fp8.h>
+namespace seer {
+static constexpr int MAX_N     = 2048;
+static constexpr int MAX_TILES = 32;
+static constexpr int MAX_RG4   = 512;
+static constexpr int MAX_H     = 16;
+static constexpr int SP_DIAG   = 7;
+static constexpr int SP_SEER_K = 6;
+
+__device__ __forceinline__ float e4m3ToF(uint8_t b) {
+  __nv_fp8_e4m3 x; *reinterpret_cast<uint8_t*>(&x) = b; return (float)x;
+}
+__device__ __forceinline__ void unpackE4m3x4ToF(uint32_t w, float& f0, float& f1, float& f2, float& f3) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+  uint32_t h01, h23;
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h01) : "h"((uint16_t)(w & 0xffffu)));
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h23) : "h"((uint16_t)(w >> 16)));
+  const float2 a = __half22float2(*reinterpret_cast<const half2*>(&h01));
+  const float2 b = __half22float2(*reinterpret_cast<const half2*>(&h23));
+  f0 = a.x; f1 = a.y; f2 = b.x; f3 = b.y;
+#else
+  f0 = e4m3ToF((uint8_t)(w & 0xffu)); f1 = e4m3ToF((uint8_t)((w >> 8) & 0xffu));
+  f2 = e4m3ToF((uint8_t)((w >> 16) & 0xffu)); f3 = e4m3ToF((uint8_t)(w >> 24));
+#endif
+}
+__device__ __forceinline__ void emitQ8(const uint8_t* Ys, half* seerQ, int row, int j0, int n, int T, int c, bool pkQ = true) {
+  const int h = c >> 5, lane = c & 31, d4 = (lane & 7) << 2, rGrp = lane >> 3, tLen = min(64, n - j0);
+  float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+  if (pkQ) {
+    const uint8_t* base = Ys + (h << 11);
+#pragma unroll 4
+    for (int r = rGrp; r < tLen; r += 4) {
+      const uint32_t w = *reinterpret_cast<const uint32_t*>(base + (r << 5) + (d4 ^ (((r >> 2) & 1) << 4)));
+      float f0, f1, f2, f3; unpackE4m3x4ToF(w, f0, f1, f2, f3);
+      s0 += f0; s1 += f1; s2 += f2; s3 += f3;
+    }
+  } else {
+    const int c4 = (h << 5) + d4;
+#pragma unroll 4
+    for (int r = rGrp; r < tLen; r += 4) {
+      const uint32_t w = *reinterpret_cast<const uint32_t*>(Ys + (r << 7) + (c4 ^ ((r & 7) << 4)));
+      float f0, f1, f2, f3; unpackE4m3x4ToF(w, f0, f1, f2, f3);
+      s0 += f0; s1 += f1; s2 += f2; s3 += f3;
+    }
+  }
+#pragma unroll
+  for (int o = 8; o <= 16; o <<= 1) {
+    s0 += __shfl_xor_sync(0xffffffffu, s0, o); s1 += __shfl_xor_sync(0xffffffffu, s1, o);
+    s2 += __shfl_xor_sync(0xffffffffu, s2, o); s3 += __shfl_xor_sync(0xffffffffu, s3, o);
+  }
+  const float sv = (rGrp < 2) ? ((rGrp == 0) ? s0 : s1) : ((rGrp == 2) ? s2 : s3);
+  seerQ[((size_t)row * (size_t)T + (size_t)(j0 >> 6)) * 128u + (size_t)((h << 5) + d4 + rGrp)] =
+      __float2half_rn(sv / fmaxf((float)tLen, 1.f));
+}
+__device__ __forceinline__ void emitQ16(const uint8_t* Ys, half* seerQ, int row, int j0, int n, int T, int c, bool pack16, float qMul) {
+  const int h = c >> 5, lane = c & 31, d2 = (lane & 15) << 1, rGrp = lane >> 4, tLen = min(64, n - j0);
+  float s0 = 0.f, s1 = 0.f;
+  const int chunk = d2 >> 3, sub = (d2 & 7) << 1;
+  if (pack16) {
+    const uint8_t* base = Ys + (h << 12) + sub;
+#pragma unroll 4
+    for (int r = rGrp; r < tLen; r += 2) {
+      const uint32_t w = *reinterpret_cast<const uint32_t*>(base + (r << 6) + ((chunk ^ ((r >> 1) & 3)) << 4));
+      const float2 f = __half22float2(*reinterpret_cast<const half2*>(&w)); s0 += f.x; s1 += f.y;
+    }
+  } else {
+    const uint8_t* base = Ys + ((h >> 1) << 13) + sub; const int ch = ((h & 1) << 2) + chunk;
+#pragma unroll 4
+    for (int r = rGrp; r < tLen; r += 2) {
+      const uint32_t w = *reinterpret_cast<const uint32_t*>(base + (r << 7) + ((ch ^ (r & 7)) << 4));
+      const float2 f = __half22float2(*reinterpret_cast<const half2*>(&w)); s0 += f.x; s1 += f.y;
+    }
+  }
+  s0 += __shfl_xor_sync(0xffffffffu, s0, 16); s1 += __shfl_xor_sync(0xffffffffu, s1, 16);
+  const float sv = (rGrp == 0) ? s0 : s1;
+  seerQ[((size_t)row * (size_t)T + (size_t)(j0 >> 6)) * 128u + (size_t)((h << 5) + d2 + rGrp)] =
+      __float2half_rn(sv * (qMul / fmaxf((float)tLen, 1.f)));
+}
+__device__ __forceinline__ void emitK16(const uint8_t* Ys, half* seerK, int row, int j0, int n, int T, int c, bool pack16) {
+  emitQ16(Ys, seerK, row, j0, n, T, c, pack16, 1.f);
+}
+
+template <bool BIAS_T>
+__global__ void __launch_bounds__(128, 4) biasMaxTileK(
+    const half* __restrict__ bias, int n, int stride, int tiles,
+    float* __restrict__ bMax, uint8_t* __restrict__ tileBad) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  const int kt = blockIdx.x, qt = blockIdx.y, h = blockIdx.z;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int q0 = qt * 64, qEnd = min(n, q0 + 64), qCnt = qEnd - q0;
+  const int k0 = kt * 64, kEnd = min(n, k0 + 64), kCnt = kEnd - k0;
+  float mx = -1e30f; uint32_t bad = 0u;
+  if constexpr (!BIAS_T) {
+    const bool fullK = (kCnt == 64);
+    for (int ql = warp; ql < qCnt; ql += 4) {
+      const half* rp = bias + ((size_t)h * (size_t)n + (size_t)(q0 + ql)) * (size_t)stride + k0;
+      const int kl0 = lane * 2;
+      if (fullK && (((uintptr_t)rp & 3u) == 0u)) {
+        const float2 fv = __half22float2(*reinterpret_cast<const half2*>(rp + kl0));
+        if (isnan(fv.x) || (isinf(fv.x) && fv.x > 0.f)) bad = 1u; else if (!isinf(fv.x)) mx = fmaxf(mx, fv.x);
+        if (isnan(fv.y) || (isinf(fv.y) && fv.y > 0.f)) bad = 1u; else if (!isinf(fv.y)) mx = fmaxf(mx, fv.y);
+      } else {
+        if (kl0 < kCnt) { const float x = __half2float(rp[kl0]); if (isnan(x) || (isinf(x) && x > 0.f)) bad = 1u; else if (!isinf(x)) mx = fmaxf(mx, x); }
+        if (kl0 + 1 < kCnt) { const float y = __half2float(rp[kl0 + 1]); if (isnan(y) || (isinf(y) && y > 0.f)) bad = 1u; else if (!isinf(y)) mx = fmaxf(mx, y); }
+      }
+    }
+  } else {
+    const bool fullQ = (qCnt == 64);
+    for (int kl = warp; kl < kCnt; kl += 4) {
+      const half* rp = bias + ((size_t)h * (size_t)n + (size_t)(k0 + kl)) * (size_t)stride + q0;
+      const int ql0 = lane * 2;
+      if (fullQ && (((uintptr_t)rp & 3u) == 0u)) {
+        const float2 fv = __half22float2(*reinterpret_cast<const half2*>(rp + ql0));
+        if (isnan(fv.x) || (isinf(fv.x) && fv.x > 0.f)) bad = 1u; else if (!isinf(fv.x)) mx = fmaxf(mx, fv.x);
+        if (isnan(fv.y) || (isinf(fv.y) && fv.y > 0.f)) bad = 1u; else if (!isinf(fv.y)) mx = fmaxf(mx, fv.y);
+      } else {
+        if (ql0 < qCnt) { const float x = __half2float(rp[ql0]); if (isnan(x) || (isinf(x) && x > 0.f)) bad = 1u; else if (!isinf(x)) mx = fmaxf(mx, x); }
+        if (ql0 + 1 < qCnt) { const float y = __half2float(rp[ql0 + 1]); if (isnan(y) || (isinf(y) && y > 0.f)) bad = 1u; else if (!isinf(y)) mx = fmaxf(mx, y); }
+      }
+    }
+  }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
+  const uint32_t wBad = __any_sync(~0u, bad) ? 1u : 0u;
+  __shared__ float sMx[4]; __shared__ uint32_t sBad[4];
+  if (lane == 0) { sMx[warp] = mx; sBad[warp] = wBad; }
+  __syncthreads();
+  if (tid == 0) {
+    const int idx = (h * MAX_TILES + qt) * MAX_TILES + kt;
+    bMax[idx] = fmaxf(fmaxf(sMx[0], sMx[1]), fmaxf(sMx[2], sMx[3]));
+    tileBad[idx] = (uint8_t)((sBad[0] | sBad[1] | sBad[2] | sBad[3]) ? 1u : 0u);
+  }
+#else
+  (void)bias; (void)n; (void)stride; (void)tiles; (void)bMax; (void)tileBad;
+#endif
+}
+
+__global__ void __launch_bounds__(256, 4) seerMeanRg4MaskK(
+    int n, int tiles, int topK, uint32_t spDiag,
+    const half* __restrict__ seerQ, const half* __restrict__ seerK,
+    const float* __restrict__ bMax, const uint8_t* __restrict__ tileBad, uint32_t* __restrict__ spBuf) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  const int g = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int r0 = g * 4, rEnd = min(n, r0 + 4), rCnt = max(1, rEnd - r0);
+  const float invR = 1.f / (float)rCnt;
+  const uint32_t fullM = (tiles >= 32) ? 0xffffffffu : ((1u << tiles) - 1u);
+  __shared__ float sQMean[4][MAX_TILES][32];
+  __shared__ float sKMean[4][32][MAX_TILES + 1];
+  const int totalTC = tiles * 128; bool badInput = false;
+  for (int idx = tid; idx < totalTC; idx += 256) {
+    const int t = idx >> 7, c = idx & 127, h = c >> 5, d = c & 31;
+    float qSum = 0.f, kSum = 0.f;
+#pragma unroll
+    for (int dr = 0; dr < 4; ++dr) {
+      const int row = r0 + dr;
+      if (row < rEnd) {
+        const size_t off = ((size_t)row * (size_t)tiles + (size_t)t) * 128u + (size_t)c;
+        const half q = seerQ[off], k = seerK[off];
+        badInput |= ((__half_as_ushort(q) & 0x7c00u) == 0x7c00u) || ((__half_as_ushort(k) & 0x7c00u) == 0x7c00u);
+        qSum += __half2float(q); kSum += __half2float(k);
+      }
+    }
+    sQMean[h][t][d] = qSum * invR;
+    sKMean[h][d][t] = kSum * invR;
+  }
+  const bool denseGroup = __syncthreads_or(badInput) != 0;
+  const int h = warp >> 1, wSub = warp & 1;
+  uint32_t* itemMask = spBuf + 16; const size_t maskBase = (size_t)(g * 4 + h) * 32u;
+  for (int qt = wSub; qt < tiles; qt += 2) {
+    float score = -1e30f;
+    bool bBad = false;
+    if (lane < tiles) {
+      float acc = 0.f;
+#pragma unroll
+      for (int d = 0; d < 32; ++d) acc = fmaf(sQMean[h][qt][d], sKMean[h][d][lane], acc);
+      const int bIdx = (h * MAX_TILES + qt) * MAX_TILES + lane;
+      bBad = (tileBad[bIdx] != 0u);
+      score = acc + bMax[bIdx];
+    }
+    const bool anyBad = __any_sync(~0u, bBad) || denseGroup;
+    int rk = 0;
+#pragma unroll
+    for (int j = 0; j < tiles; ++j) {
+      const float vj = __shfl_sync(~0u, score, j);
+      rk += (vj > score) || (vj == score && j < lane);
+    }
+    uint32_t m = anyBad ? fullM : __ballot_sync(~0u, (lane < tiles) && (rk < topK));
+    if (spDiag & 1u) m |= (1u << qt);
+    if (spDiag & 4u) { if (qt > 0) m |= (1u << (qt - 1)); if (qt + 1 < tiles) m |= (1u << (qt + 1)); }
+    m |= (1u << (tiles - 1));
+    m &= fullM;
+    if (__popc(m) < 3) m = (m | 7u) & fullM;
+    if (lane == 0) itemMask[maskBase + (size_t)qt] = m;
+  }
+  if (blockIdx.x == 0 && tid == 0) {
+    spBuf[0] = 2u; spBuf[1] = spDiag; spBuf[2] = (uint32_t)tiles; spBuf[3] = 4u;
+#pragma unroll
+    for (int z = 4; z < 16; ++z) spBuf[z] = 0u;
+  }
+#else
+  (void)n; (void)tiles; (void)topK; (void)spDiag; (void)seerQ; (void)seerK; (void)bMax; (void)tileBad; (void)spBuf;
+#endif
+}
+
+inline void ckCuda(cudaError_t e) { if (e != cudaSuccess) { fprintf(stderr, "seer_meta: %s\n", cudaGetErrorString(e)); exit(1); } }
+struct MetaBuf { half* qMean = nullptr; half* kMean = nullptr; float* bMax = nullptr; uint8_t* tileBad = nullptr; };
+inline MetaBuf& metaDev() {
+  static LF_TLS MetaBuf m{};
+  if (!m.qMean) {
+    const size_t elems = (size_t)MAX_N * MAX_TILES * 128u;
+    ckCuda(cudaMalloc(&m.qMean, elems * sizeof(half)));
+    ckCuda(cudaMalloc(&m.kMean, elems * sizeof(half)));
+    ckCuda(cudaMalloc(&m.bMax, (size_t)MAX_H * MAX_TILES * MAX_TILES * sizeof(float)));
+    ckCuda(cudaMalloc(&m.tileBad, (size_t)MAX_H * MAX_TILES * MAX_TILES * sizeof(uint8_t)));
+  }
+  return m;
+}
+inline void launchSelector(const half* bias, bool biasT, int n, int stride, int heads, uint32_t* spBuf, cudaStream_t stream) {
+  const int tiles = (n + 63) / 64, rg4 = (n + 3) / 4;
+  if (heads != 4 || tiles < 4 || tiles > MAX_TILES || rg4 > MAX_RG4) return;
+  static const int topK = getenv("AF3_SEER_K") ? atoi(getenv("AF3_SEER_K")) : SP_SEER_K;
+  static const uint32_t diag = getenv("AF3_SEER_DIAG") ? (uint32_t)atoi(getenv("AF3_SEER_DIAG")) : (uint32_t)SP_DIAG;
+  auto& m = metaDev();
+  if (biasT) biasMaxTileK<true><<<dim3(tiles, tiles, heads), 128, 0, stream>>>(bias, n, stride, tiles, m.bMax, m.tileBad);
+  else       biasMaxTileK<false><<<dim3(tiles, tiles, heads), 128, 0, stream>>>(bias, n, stride, tiles, m.bMax, m.tileBad);
+  seerMeanRg4MaskK<<<rg4, 256, 0, stream>>>(n, tiles, topK, diag, m.qMean, m.kMean, m.bMax, m.tileBad, spBuf);
+}
+}  // namespace seer
 #include <cuda.h>
 
 namespace fl90 {
@@ -67,6 +299,12 @@ struct GateOut {
   const half* Wq = nullptr; const float* gamma = nullptr; const float* beta = nullptr; const float* qb = nullptr;
 };
 inline LF_TLS GateOut GATE_OUT;
+inline LF_TLS bool SEER16_PASS = false;
+inline LF_TLS bool SEER_READY = false;
+inline LF_TLS unsigned SEER16_CALLS = 0;
+inline int seerTria16Env() { static const int v = getenv("AF3_SEER_TRIA16") ? atoi(getenv("AF3_SEER_TRIA16")) : 0; return v; }
+inline int seerMinN() { static const int v = getenv("AF3_SEER_MIN_N") ? atoi(getenv("AF3_SEER_MIN_N")) : 900; return v; }
+inline bool seerTraceEnv() { static const bool v = getenv("AF3_SEER_TRACE") && atoi(getenv("AF3_SEER_TRACE")); return v; }
 // Hopper block-sparse pair attention (AF3_FL_SP_MODE=2 default ON for --approx=2 without --toma; 0=off; 1=adaptive smooth b_lse; 9=all-ones diagnostic control).
 inline bool spPassesSetEnv() { static const bool v = getenv("AF3_FL_SP_PASSES") != nullptr; return v; }
 inline int spPassesEnv() { static const int v = getenv("AF3_FL_SP_PASSES") ? atoi(getenv("AF3_FL_SP_PASSES")) : -1; return v; }
@@ -143,6 +381,7 @@ inline void resetJobPvHacc() { PV_TRUNK_REDONE = false;
   PV_HACC_OFF = false;
   PV_HACC_USED = false;
   SPARSE_PASS = false;
+  SEER16_PASS = false; SEER_READY = false; SEER16_CALLS = 0;
   SPARSE_CALLS = 0; SPARSE_LM64_CALLS = 0; SPARSE_LM64_QKVG_CALLS = 0; SPARSE_PLAIN_CALLS = 0; SPARSE_DENSE_CALLS = 0;
   V8T_MISS = false;
   void* vp = nullptr;
@@ -12655,6 +12894,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
   // (#1223b) Optional early-pass TRUNK_COARSE key-axis merging (AF3_TRIA_KG=1 identity, 2=2:1, 4=4:1)
   int tkTiles = 0;
   const uint8_t* tkBlk32kBuf = nullptr;
+  const bool seerReady = SEER_READY; SEER_READY = false;
   const half* biasUse = bias;
   int biasD0 = stride, biasD1 = n;
   if constexpr (D == 32 && R == 4 && NST == 3 && MB == 1 && std::is_same_v<OT, half>) {
@@ -13218,6 +13458,14 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                   ++SPARSE_CALLS; ++SPARSE_PLAIN_CALLS; spRan16 = true;
                 }
               }
+              if (!spRan16 && SEER16_PASS && seerReady && pvHaccMode16 == 3 && lfmath::allowApprox2() && p.nk == 0 &&
+                  at == 0 && r == rows && rows == (size_t)n && heads == 4 && D == 32 &&
+                  n >= seerMinN() && n <= seer::MAX_N && flFrozen16(p, true, true)) {
+                uint32_t* sp = spBufDev();
+                seer::launchSelector(biasUse, p.biasT, n, stride, heads, sp, STREAM);
+                p.qBias = reinterpret_cast<const float*>(sp);
+                ++SEER16_CALLS; spRan16 = true;
+              }
               if (!spRan16 && SPARSE_PASS) ++SPARSE_DENSE_CALLS;
               if (last <= 16) streamRows16_4x4<16>(p, sms, useRh4x4, pvHaccMode16, hPair);
               else if (last <= 32) streamRows16_4x4<32>(p, sms, useRh4x4, pvHaccMode16, hPair);
@@ -13239,6 +13487,14 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                             qLay16, ((useBlk32k ? blk32kT : 0) << 4) | 0, false);
                 p.qBias = reinterpret_cast<const float*>(spBufDev());
                 ++SPARSE_CALLS; ++SPARSE_PLAIN_CALLS; spRan16_3 = true;
+              }
+              if (!spRan16_3 && SEER16_PASS && seerReady && pvHaccMode16 == 3 && lfmath::allowApprox2() && p.nk == 0 &&
+                  at == 0 && r == rows && rows == (size_t)n && heads == 4 && D == 32 &&
+                  n >= seerMinN() && n <= seer::MAX_N && flFrozen16(p, true, true)) {
+                uint32_t* sp = spBufDev();
+                seer::launchSelector(biasUse, p.biasT, n, stride, heads, sp, STREAM);
+                p.qBias = reinterpret_cast<const float*>(sp);
+                ++SEER16_CALLS; spRan16_3 = true;
               }
               if (!spRan16_3 && SPARSE_PASS) ++SPARSE_DENSE_CALLS;
               if (last <= 16) streamRows16_4x3<16>(p, sms, useRh, pvHaccMode16);

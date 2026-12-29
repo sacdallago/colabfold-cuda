@@ -1309,13 +1309,19 @@ static int foldMain(int argc, char** argv) {
         const int spDefHi = (spMode == 2) ? std::min(8, std::max(0, lastPass + 1 - 3))
                                           : ((hiEff > cr.first) ? hiEff : std::min(8, std::max(0, lastPass + 1 - 3)));
         const int spHi = spPassesSet ? ((spPassesCfg < 0) ? lastPass : ((spPassesCfg >= 99) ? (lastPass + 1) : std::min(spPassesCfg, lastPass))) : spDefHi;
-        const bool wantSp = spEligible && !wantTK && ((spPassesSet || spMode == 2) ? (spHi > 0 && pass < spHi)
-                                                                                   : ((hiEff > cr.first) ? wantC : (spHi > 0 && pass < spHi)));
+        const int seer16Mode = fl90::seerTria16Env();
+        const bool wantSeer16 = (seer16Mode > 0) && !fp8TriHopper() && fast && hopperKernels() && !trunkRedo && !pvRedo && !sharded(t) &&
+                                recycleTolerance <= 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && lfmath::allowApprox2() && spAllowedByMode &&
+                                t.n >= fl90::seerMinN() && t.n <= seer::MAX_N && !wantTK && (seer16Mode >= 2 || pass < lastPass);
+        if (wantSeer16) { (void)seer::metaDev(); (void)fl90::spBufDev(); }
+        const bool wantSp = !wantSeer16 && spEligible && !wantTK && ((spPassesSet || spMode == 2) ? (spHi > 0 && pass < spHi)
+                                                                                                   : ((hiEff > cr.first) ? wantC : (spHi > 0 && pass < spHi)));
         if (pass == 0) {
           lfmath::TRUNK_COARSE = wantC;
           fl90::TRI_KEY_PASS = wantTK;
           fl90::SPARSE_PASS = wantSp;
-        } else if (wantC != lfmath::TRUNK_COARSE || wantTK != fl90::TRI_KEY_PASS || wantSp != fl90::SPARSE_PASS) {
+          fl90::SEER16_PASS = wantSeer16;
+        } else if (wantC != lfmath::TRUNK_COARSE || wantTK != fl90::TRI_KEY_PASS || wantSp != fl90::SPARSE_PASS || wantSeer16 != fl90::SEER16_PASS) {
           if (rollLook && pass >= 2 && trunkRedo < 2 && !pvRedo && trunkRedoAllowed() && fl90::pvRollHit(pass - 2)) {
             CK(cudaDeviceSynchronize());
             if (trunkGraph)  { CK(cudaGraphExecDestroy(trunkGraph));  trunkGraph  = nullptr; }
@@ -1323,17 +1329,19 @@ static int foldMain(int argc, char** argv) {
             triP8EndFold(); (void)fl90::pvTrunkOverflowed();
             const bool smaller = !trunkRedo && kshiftDrop && gout90::kShiftBigWindow(t.n);
             startTrunkRedo("a later pass of the trunk", smaller ? 1 : 2);
-            lfmath::TRUNK_COARSE = false; fl90::TRI_KEY_PASS = false; fl90::SPARSE_PASS = false; goto trunkAgain;
+            lfmath::TRUNK_COARSE = false; fl90::TRI_KEY_PASS = false; fl90::SPARSE_PASS = false; fl90::SEER16_PASS = false; goto trunkAgain;
           }
           if (trunkGraph)  { CK(cudaGraphExecDestroy(trunkGraph));  trunkGraph  = nullptr; }
           if (trunkGraphA) { CK(cudaGraphExecDestroy(trunkGraphA)); trunkGraphA = nullptr; }
           const bool prevSp = fl90::SPARSE_PASS;
+          const bool prevSeer = fl90::SEER16_PASS;
           lfmath::TRUNK_COARSE = wantC;
           fl90::TRI_KEY_PASS = wantTK;
           fl90::SPARSE_PASS = wantSp;
-          if (!wantC && !wantTK && !wantSp && trunkCoarseLateEager() && (lastPass - pass + 1) <= 3) {
+          fl90::SEER16_PASS = wantSeer16;
+          if (!wantC && !wantTK && !wantSp && !wantSeer16 && trunkCoarseLateEager() && (lastPass - pass + 1) <= 3) {
             skipLateGraph = true;
-          } else if (fp8TriHopper() || trunkCoarseWeightsDiffer() || (wantSp && !prevSp)) {
+          } else if (fp8TriHopper() || trunkCoarseWeightsDiffer() || (wantSp && !prevSp) || (wantSeer16 != prevSeer)) {
             recycledEagerly = false;
           }
         }
@@ -1516,6 +1524,11 @@ static int foldMain(int argc, char** argv) {
     triP8EndFold();
     if (trunkGraph) CK(cudaGraphExecDestroy(trunkGraph));
     if (trunkGraphA) CK(cudaGraphExecDestroy(trunkGraphA));
+    if (fl90::seerTraceEnv() && fl90::seerTria16Env() > 0) {
+      printf("seer16: launched %u sparse TriAttn calls (n=%d minN=%d)\n", fl90::SEER16_CALLS, t.n, fl90::seerMinN());
+      fflush(stdout);
+    }
+    fl90::SEER16_CALLS = 0; fl90::SEER16_PASS = false; fl90::SEER_READY = false;
     // (trunklook above: the two looks below copied behind the trunk and read after the preparation is queued)
     const bool lookLater = (HOST_GAP & 1) && mg::WORLD == 1 && !sharded(t) && framesDir.empty() && !shortPair(pairs, t.C) && !fl90::V8T_MISS &&
                            !saveEmbeddings && !saveDistogram && !STAGES && !M.flag("trunk.dialect.structuralTokens") &&

@@ -83,6 +83,9 @@ struct ParamsGG {
   CUtensorMap mk8t;     // (K8T: e4m3 K; Blk32K when !K8: f16 [rg4*4+h][8*T][64][32] SW64)
   int k8tT = 0; bool k8tOn = false, kv8p = false, qPk = false;
   bool blk32kOn = false, blk32kOnly = false;
+  half* seerQ = nullptr;
+  half* seerK = nullptr;
+  int seerT = 0;
   uint32_t v8sc = 0x4c004c00u;
   int x8 = 0;           // (#438B: gathered input is e4m3 [rows][n][128], 8 KiB SW128 TMA, 16B private LDSM order)
   CUtensorMap mv8t;
@@ -2036,6 +2039,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
                 issueP(k + 1);
               }
             }
+            if (p.seerQ && !(EDGE && isEdge)) { seer::emitQ8(Ys, p.seerQ, ar, b0, p.n, p.seerT, tid & 127, pkQ); barSync(1 + cw); }
             return;
           }
         }
@@ -2119,6 +2123,8 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
             }
           }
         }
+        if (p.seerQ && !K8 && blk == 0 && !(EDGE && isEdge)) { seer::emitQ16(Ys, p.seerQ, ar, b0, p.n, p.seerT, tid & 127, QPK16 && !EDGE, qh ? 1.f : 0.2550339f); barSync(1 + cw); }
+        if (p.seerK && !K8 && blk == 1 && !b32k && !(EDGE && isEdge)) { seer::emitK16(Ys, p.seerK, ar, b0, p.n, p.seerT, tid & 127, false); barSync(1 + cw); }
         if (b32k) {
           if (!skipOld16) {
             barSync(1 + cw);
@@ -2212,6 +2218,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
               asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
             }
             if (p.lmKvDst) { fl90::lm64EmitBlk32K(Ys, p.lmKvDst, ar, b0 / 64, p.n, p.lmRg4, blk == 2 ? 1 : 0, tid & 127); barSync(1 + cw); }
+            if (p.seerK && blk == 1 && !(EDGE && isEdge)) { seer::emitK16(Ys, p.seerK, ar, b0, p.n, p.seerT, tid & 127, true); barSync(1 + cw); }
           }
         }
       };
@@ -2480,6 +2487,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
   fl90::Q8_16_ARMED = false;
   fl90::V8T_ONLY = false;
   fl90::V8T_BIAST = false;
+  fl90::SEER_READY = false;
   fl90::BIAST16 = false;
   if (!on || tr || ob || go.qb || q0 != 0 || rows != (size_t)n * n || !FUSE_GIN.out || !FUSE_GIN.bias) return false;
   static const bool k8on = fp8TriHopper() && !(getenv("AF3_K8") && !atoi(getenv("AF3_K8")));
@@ -2495,7 +2503,9 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
   static const bool ttOff_e = getenv("AF3_GG_TT") && atoi(getenv("AF3_GG_TT")) == 0;
   const bool whole721 = !ttOff_e && ((k8 && q8 && pv8_e >= 4 && fl90::edgeV8T(n) && fl90::pvHaccPlan(n, 4, 32, true, true).mode == 3) ||
                                      (!k8 && !q8 && fl90::edgeB32(n) && fl90::pvHaccPlan(n, 4, 32, false, false).mode == 3));
-  const bool useEdge = (tail >= 1 && tail <= 16 && n >= 64 && wavesEdge < wavesPlain) && !(pv8_e >= 4 && k8 && q8 && fl90::flS8_400(n)) && !whole721;
+  const bool wantSeerWhole = fl90::SEER16_PASS && !k8 && !q8 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+                             lfmath::allowApprox2() && n >= fl90::seerMinN() && n <= seer::MAX_N;
+  const bool useEdge = (tail >= 1 && tail <= 16 && n >= 64 && wavesEdge < wavesPlain) && !(pv8_e >= 4 && k8 && q8 && fl90::flS8_400(n)) && !whole721 && !wantSeerWhole;
   static const bool ggSm = !(getenv("AF3_GG_SMEM") && !atoi(getenv("AF3_GG_SMEM")));
 #if !defined(AF3_GG_FAST) || AF3_GG_FAST
   static const bool ggFoldEnv = !(getenv("AF3_GG_FOLD") && !atoi(getenv("AF3_GG_FOLD")));
@@ -2938,7 +2948,8 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
     static const int ttEnv = getenv("AF3_GG_TT") ? atoi(getenv("AF3_GG_TT")) : -1;
     const bool want8t = pv8 >= 4 && fl90::v8tWindow(n, pv8) && k8 && q8 && lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
     const bool wantBlk32k = !k8 && !q8 && fl90::blk32kOn(n) && !fl90::PV_HACC_OFF;
-    const bool tt = ttEnv >= 0 ? (ttEnv > 0) : (want8t || wantBlk32k);
+    const bool wantSeerCol = wantSeerWhole && !useEdge;
+    const bool tt = ttEnv >= 0 ? (ttEnv > 0) : (want8t || wantBlk32k || wantSeerCol);
     if (tt) {
       p.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gathered, { (uint64_t)C, (uint64_t)n, (uint64_t)n },
                         { (uint64_t)C * 2, (uint64_t)n * C * 2 }, { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -3049,6 +3060,11 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
       const bool biasT16 = !want8t && wantBlk32k && p.blk32kOn && ttEnv < 0 && !FUSE_GIN.swapBias && fl90::biasT16Takes(n, 4);
       if (!(biasT && p.v8t) && !biasT16) p.swap = !p.swap;   // (#333 only with the V^T armed; the stock TT flip otherwise)
       fl90::V8T_BIAST = biasT && p.v8t;
+      if (wantSeerCol && p.tt && !p.tkTileSlot) {
+        auto& sm = seer::metaDev();
+        p.seerQ = sm.qMean; p.seerK = sm.kMean; p.seerT = (n + 63) / 64;
+        fl90::SEER_READY = true;
+      }
       fl90::BIAST16 = biasT16;
     }
   }
