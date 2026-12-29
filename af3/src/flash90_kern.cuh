@@ -91,6 +91,9 @@ inline LF_TLS GateOut GATE_OUT;
 #ifndef LF_FL_SP_SEER
 #define LF_FL_SP_SEER 1
 #endif
+#ifndef LF_FL16_SP_SEER
+#define LF_FL16_SP_SEER 0
+#endif
 #ifndef LF_FL_SP_SEER_K
 #define LF_FL_SP_SEER_K 8
 #endif

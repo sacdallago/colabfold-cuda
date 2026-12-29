@@ -1007,7 +1007,7 @@ template <bool K8, bool Q8, int LM = 0, bool K136 = false, int PACK_M = 0, bool 
 __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant__ ParamsTG p) {
 #if LF_GIN90
   using Round = bytes16::RoundBits<RF3_TRIM>;
-  static_assert(!SEER || (K8 && Q8 && PACK_M == 2), "SEER requires packed 8-bit rows");
+  static_assert(!SEER || (((K8 && Q8) || (LF_FL16_SP_SEER && !K8 && !Q8)) && PACK_M == 2), "SEER requires packed rows");
   static_assert(R_ == 2 || (R_ == 3 && PROD_E8), "toutGin90K R=3 requires PROD_E8");
   static_assert(!GO_E8 || (LM >= 2 && (HACC || QKV_E8)), "toutGin90K GO_E8 requires LM>=2 and HACC or QKV_E8");
   static_assert(!QKV_E8 || (GO_E8 && K8 && Q8 && LM == 3 && !HACC && K136), "toutGin90K QKV_E8 constraints");
@@ -1734,6 +1734,12 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
                          :: "l"(&p.mo8), "r"(su(Ys)), "r"(0), "r"(j0), "r"(i), "r"(0) : "memory");
             asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
           }
+#if LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
+          if constexpr (SEER) {
+            seer::emitQ8(Ys, p.seerQ, i, j0, p.L, p.seerT, tid & 127, true);
+            barSync(1 + wg);
+          }
+#endif
           return;
         }
       }
@@ -2022,20 +2028,28 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
       }
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
       barSync(1 + wg);
+      if constexpr (PACKED && !K8) {
+        if (blk != 0) {
+          if (issuer) {
+            const uint64_t gBase = (uint64_t)(p.kvPack + (((size_t)(i >> 2) * (size_t)p.kvT + (size_t)(j0 >> 6)) * 4u) * 32768u
+                                              + (uint32_t)(i & 3) * 8192u + (blk == 2 ? 4096u : 0u));
+#pragma unroll
+            for (int hh = 0; hh < 4; ++hh)
+              asm volatile("cp.async.bulk.global.shared::cta.bulk_group [%0], [%1], 4096;\n"
+                           :: "l"(gBase + (uint64_t)hh * 32768u), "r"(su(Ys) + (uint32_t)hh * 4096u) : "memory");
+            asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+          }
+#if LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
+          if constexpr (SEER) {
+            if (blk == 1) { seer::emitK16(Ys, p.seerK, i, j0, p.L, p.seerT, tid & 127, true); barSync(1 + wg); }
+          }
+#endif
+          return;
+        }
+      }
       if (issuer) {
         if constexpr (PACKED) {
-          if constexpr (!K8) {
-            if (blk != 0) {
-              const uint64_t gBase = (uint64_t)(p.kvPack + (((size_t)(i >> 2) * (size_t)p.kvT + (size_t)(j0 >> 6)) * 4u) * 32768u
-                                                + (uint32_t)(i & 3) * 8192u + (blk == 2 ? 4096u : 0u));
-#pragma unroll
-              for (int hh = 0; hh < 4; ++hh)
-                asm volatile("cp.async.bulk.global.shared::cta.bulk_group [%0], [%1], 4096;\n"
-                             :: "l"(gBase + (uint64_t)hh * 32768u), "r"(su(Ys) + (uint32_t)hh * 4096u) : "memory");
-              asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
-              return;
-            }
-          } else if (blk == 2 && !p.v8t) {
+          if constexpr (K8) { if (blk == 2 && !p.v8t) {
             const uint64_t gBase = (uint64_t)(p.kvPack + (((size_t)(i >> 2) * (size_t)p.kvT + (size_t)(j0 >> 6)) * 4u) * 24576u
                                               + 8192u + (uint32_t)(i & 3) * 4096u);
 #pragma unroll
@@ -2044,7 +2058,7 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
                            :: "l"(gBase + (uint64_t)hh * 24576u), "r"(su(Ys) + (uint32_t)hh * 4096u) : "memory");
             asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
             return;
-          }
+          } }
         }
         bool doneMo = false;
         if constexpr (!NO_EDGE) {
@@ -2072,6 +2086,14 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
         }
         asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
       }
+#if LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
+      if constexpr (SEER && !K8) {
+        if (blk == 0) {
+          seer::emitQ16(Ys, p.seerQ, i, j0, p.L, p.seerT, tid & 127, PACKED && p.qPk, p.q16s != 0.f ? 1.f : 0.25503981f);
+          barSync(1 + wg);
+        }
+      }
+#endif
       if constexpr (K8 && Q8) {
         if (blk == 2 && p.v8t && !isEdge) {
         uint32_t vr[32];
@@ -2539,8 +2561,8 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   // Only the packed TU launches write both pieces of metadata.
   if (tgK136 && fl90::SPARSE_PASS && FUSE_GIN.sparseOk &&
       !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
-      FUSE_GIN.heads == 4 && L >= LF_FL_SP_MIN_N && L <= seer::MAX_N && !useEdge &&
-      p.kvPack != nullptr && FUSE_GIN.k8 && FUSE_GIN.q8 && p.v8t) {
+      FUSE_GIN.heads == 4 && L <= seer::MAX_N && !useEdge &&
+      p.kvPack != nullptr && ((L >= LF_FL_SP_MIN_N && FUSE_GIN.k8 && FUSE_GIN.q8 && p.v8t) || (LF_FL16_SP_SEER && L >= LF_FL16_SEER_MIN_N && !FUSE_GIN.k8 && !FUSE_GIN.q8 && tgHaccHost))) {
     auto& sm = seer::metaDev();
     p.seerQ = sm.qMean;
     p.seerK = sm.kBox;

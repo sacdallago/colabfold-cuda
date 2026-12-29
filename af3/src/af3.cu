@@ -1389,8 +1389,10 @@ static int foldMain(int argc, char** argv) {
     fl90::SPARSE_PASS = false;
 #if LF_FL_SP_SEER != 0
     // Gate the whole sparse pass, including the bias-only fallback and the graph transition.
-    const bool seerJob = seerOpenBind && fast && fp8Asked90() && lfmath::allowApprox() && flSpLimit > 0 &&
-                         t.n >= LF_FL_SP_MIN_N && t.n <= seer::MAX_N && !sharded(t) && recycleTolerance <= 0 &&
+    const bool seer16Job = LF_FL16_SP_SEER && !fp8Asked90() && t.n >= LF_FL16_SEER_MIN_N;
+    const bool seer8Job = fp8Asked90() && t.n >= LF_FL_SP_MIN_N;
+    const bool seerJob = seerOpenBind && fast && (seer8Job || seer16Job) && lfmath::allowApprox() && flSpLimit > 0 &&
+                         t.n <= seer::MAX_N && !sharded(t) && recycleTolerance <= 0 &&
                          !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED;
     if (seerJob) {
       (void)fl90::spBufDev();

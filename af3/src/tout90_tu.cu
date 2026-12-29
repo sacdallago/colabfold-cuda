@@ -215,7 +215,7 @@ static void launchToutGinImpl(bool k8q8, bool tgHacc, int lm, bool k136, bool go
         if (kvRnd) {
           trim16::dispatch([&](auto trimTag) {
             constexpr bool RF3 = decltype(trimTag)::value;
-            if (pm == 2)      { static LF_TLS bool a = false; go(toutGin90K<false, false, 3, true, 2, true, false, false, true, false, 2, false, RF3>, a, "tout90::toutGin90K16<3,K136,P2,H,R>"); }
+            if (pm == 2)      { static LF_TLS bool a = false; go(toutGin90K<false, false, 3, true, 2, true, false, false, true, false, 2, false, RF3, (LF_FL16_SP_SEER != 0) && SEER>, a, "tout90::toutGin90K16<3,K136,P2,H,R>"); }
             else if (pm == 1) { static LF_TLS bool a = false; go(toutGin90K<false, false, 3, true, 1, true, false, false, true, false, 2, false, RF3>, a, "tout90::toutGin90K16<3,K136,P1,H,R>"); }
             else              { static LF_TLS bool a = false; go(toutGin90K<false, false, 3, true, 0, true, false, false, true, false, 2, false, RF3>, a, "tout90::toutGin90K16<3,K136,H,R>"); }
           });

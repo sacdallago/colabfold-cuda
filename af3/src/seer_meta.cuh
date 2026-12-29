@@ -12,6 +12,9 @@
 #ifndef LF_FL_SP_SEER
 #define LF_FL_SP_SEER 1
 #endif
+#ifndef LF_FL16_SP_SEER
+#define LF_FL16_SP_SEER 0
+#endif
 
 #if LF_FL_SP_SEER != 0
 #include <cuda.h>
@@ -110,6 +113,50 @@ __device__ __forceinline__ void emitQ8(const uint8_t* Ys, half* seerQ, int row, 
       __float2half_rn(sv / fmaxf((float)tLen, 1.f));
 }
 
+#ifndef LF_FL16_SEER_MIN_N
+#define LF_FL16_SEER_MIN_N 900
+#endif
+#ifndef LF_FL16_SEER_K
+#define LF_FL16_SEER_K 6
+#endif
+
+#if LF_FL16_SP_SEER != 0
+// 16-bit Fused producer helper 1: FP16 Ys (pack16=true: SW64 [4h][64][64B]; pack16=false: SW128 2x[64][128B]) -> 256B FP16 qMean.
+__device__ __forceinline__ void emitQ16(const uint8_t* Ys, half* seerQ, int row, int j0, int n, int T, int c, bool pack16, float qMul) {
+  const int h = c >> 5, lane = c & 31;
+  const int d2 = (lane & 15) << 1, rGrp = lane >> 4;
+  const int tLen = min(64, n - j0);
+  float s0 = 0.f, s1 = 0.f;
+  const int chunk = d2 >> 3, sub = (d2 & 7) << 1;
+  if (pack16) {
+    const uint8_t* base = Ys + (h << 12) + sub;
+#pragma unroll 4
+    for (int r = rGrp; r < tLen; r += 2) {
+      const uint32_t w = *reinterpret_cast<const uint32_t*>(base + (r << 6) + ((chunk ^ ((r >> 1) & 3)) << 4));
+      const float2 f = __half22float2(*reinterpret_cast<const half2*>(&w));
+      s0 += f.x; s1 += f.y;
+    }
+  } else {
+    const uint8_t* base = Ys + ((h >> 1) << 13) + sub;
+    const int ch = ((h & 1) << 2) + chunk;
+#pragma unroll 4
+    for (int r = rGrp; r < tLen; r += 2) {
+      const uint32_t w = *reinterpret_cast<const uint32_t*>(base + (r << 7) + ((ch ^ (r & 7)) << 4));
+      const float2 f = __half22float2(*reinterpret_cast<const half2*>(&w));
+      s0 += f.x; s1 += f.y;
+    }
+  }
+  s0 += __shfl_xor_sync(0xffffffffu, s0, 16);
+  s1 += __shfl_xor_sync(0xffffffffu, s1, 16);
+  const float sv = (rGrp == 0) ? s0 : s1;
+  seerQ[((size_t)row * (size_t)T + (size_t)(j0 >> 6)) * 128u + (size_t)((h << 5) + d2 + rGrp)] =
+      __float2half_rn(sv * (qMul / fmaxf((float)tLen, 1.f)));
+}
+// 16-bit Fused producer helper 2: FP16 Ys -> 256B coalesced FP16 tile-mean k_mean (stored in seerK buffer).
+__device__ __forceinline__ void emitK16(const uint8_t* Ys, uint16_t* seerK, int row, int j0, int n, int T, int c, bool pack16) {
+  emitQ16(Ys, reinterpret_cast<half*>(seerK), row, j0, n, T, c, pack16, 1.f);
+}
+#endif
 // Fused producer helper 2: FP8 SW32 Ys [4h][64][32B] -> 256B coalesced exact {kMin, kMax} E4M3.
 // 4-way row split + uint32 LDS.32 (16 steps vs 64, 0 SMEM bank conflicts, SIMD sign-magnitude bijection + __vminu4/__vmaxu4).
 __device__ __forceinline__ void emitK8(const uint8_t* Ys, uint16_t* seerK, int row, int j0, int n, int T, int c) {
@@ -149,6 +196,11 @@ __device__ __forceinline__ void emitK8(const uint8_t* Ys, uint16_t* seerK, int r
 void launchSelectorTU(const half* bias, bool biasT, int n, int stride, int heads,
                       half* qMean, uint16_t* kBox, float* rowLse, float* bMax, uint8_t* tileBad,
                       uint32_t* mask886, uint32_t* spBuf, cudaStream_t stream);
+#if LF_FL16_SP_SEER != 0
+void launchMeanSelectorTU(const half* bias, bool biasT, int n, int stride, int heads, int topK,
+                          half* qMean, const half* kMean, float* rowLse, float* bMax, uint8_t* tileBad,
+                          uint32_t* spBuf, cudaStream_t stream);
+#endif
 
 inline void ckCuda(cudaError_t e) {
   if (e != cudaSuccess) {
@@ -186,6 +238,14 @@ inline void launchSelector(const half* bias, bool biasT, int n, int stride, int 
   launchSelectorTU(bias, biasT, n, stride, heads,
                    m.qMean, m.kBox, m.rowLse, m.bMax, m.tileBad, m.mask886, spBuf, stream);
 }
+#if LF_FL16_SP_SEER != 0
+inline void launchMeanSelector(const half* bias, bool biasT, int n, int stride, int heads,
+                               uint32_t* spBuf, cudaStream_t stream) {
+  auto& m = metaDev();
+  launchMeanSelectorTU(bias, biasT, n, stride, heads, LF_FL16_SEER_K,
+                       m.qMean, reinterpret_cast<const half*>(m.kBox), m.rowLse, m.bMax, m.tileBad, spBuf, stream);
+}
+#endif
 #endif
 
 }  // namespace seer

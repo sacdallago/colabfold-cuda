@@ -384,6 +384,100 @@ __global__ void __launch_bounds__(256, 3) seerRg4MaskK(
 #endif
 }
 
+#if LF_FL16_SP_SEER != 0
+// Fixed-Top-K Tile-Mean selector (S = dot(q_mean, k_mean) + b_max, 0 box fallback, 16 KiB SMEM).
+__global__ void __launch_bounds__(256, 3) seerRg4MeanMaskK(
+    int n, int tiles, int topK, uint32_t spDiag,
+    const half* __restrict__ seerQ,
+    const half* __restrict__ seerK,
+    const float* __restrict__ bMax,
+    uint32_t* __restrict__ spBuf) {
+#if LF_FL90
+  const int g = blockIdx.x;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int r0 = g * 4, rEnd = min(n, r0 + 4), rCnt = max(1, rEnd - r0);
+  const float invR = 1.f / (float)rCnt;
+  __shared__ half sQ[32][128];
+  __shared__ half sK[32][130];
+  bool badInput = false;
+  const int total = tiles * 128;
+  for (int idx = tid; idx < total; idx += 256) {
+    const int t = idx >> 7, c = idx & 127;
+    float sq = 0.f, sk = 0.f;
+    for (int r = r0; r < rEnd; ++r) {
+      const size_t off = ((size_t)r * (size_t)tiles + (size_t)t) * 128u + (size_t)c;
+      const float qv = __half2float(seerQ[off]);
+      const float kv = __half2float(seerK[off]);
+      if (!isfinite(qv) || !isfinite(kv)) { badInput = true; }
+      sq += qv; sk += kv;
+    }
+    sQ[t][c] = __float2half_rn(sq * invR);
+    sK[t][c] = __float2half_rn(sk * invR);
+  }
+  const bool denseGroup = __syncthreads_or(badInput) != 0;
+  const int h = warp >> 1, wSub = warp & 1;
+  uint32_t* itemMask = spBuf + 16;
+  const size_t maskBase = (size_t)(g * 4 + h) * 32u;
+  const uint32_t fullM = (tiles >= 32) ? 0xffffffffu : ((1u << tiles) - 1u);
+  const int kWant = min(max(topK, 3), tiles);
+  for (int qt = wSub; qt < tiles; qt += 2) {
+    uint32_t m = 0u;
+    if (denseGroup || kWant >= tiles) {
+      m = fullM;
+    } else {
+      float sc = -1e30f;
+      if (lane < tiles) {
+        const half* qP = &sQ[qt][h * 32];
+        const half* kP = &sK[lane][h * 32];
+        float dot = 0.f;
+#pragma unroll
+        for (int d = 0; d < 32; ++d) {
+          dot = fmaf(__half2float(qP[d]), __half2float(kP[d]), dot);
+        }
+        const float bm = bMax[(h * MAX_TILES + qt) * MAX_TILES + lane];
+        sc = isfinite(dot) && isfinite(bm) ? (dot + bm) : 1e30f;
+      }
+      float rem = sc;
+      for (int sel = 0; sel < kWant; ++sel) {
+        float bestV = rem;
+        int bestI = lane;
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) {
+          const float ov = __shfl_xor_sync(0xffffffffu, bestV, off);
+          const int oi = __shfl_xor_sync(0xffffffffu, bestI, off);
+          if (ov > bestV || (ov == bestV && oi < bestI)) { bestV = ov; bestI = oi; }
+        }
+        m |= (1u << (uint32_t)bestI);
+        if (lane == bestI) { rem = -1e30f; }
+      }
+      m &= fullM;
+      if (__popc(m) < 3) { m = (m | 7u) & fullM; }
+    }
+    if (lane == 0) { itemMask[maskBase + (size_t)qt] = m; }
+  }
+  if (blockIdx.x == 0 && tid == 0) {
+    spBuf[0] = 2u;
+    spBuf[1] = spDiag;
+    spBuf[2] = (uint32_t)tiles;
+    spBuf[3] = 4u;
+#pragma unroll
+    for (int z = 4; z < 16; ++z) spBuf[z] = 0u;
+  }
+#else
+  (void)n; (void)tiles; (void)topK; (void)spDiag; (void)seerQ; (void)seerK; (void)bMax; (void)spBuf;
+#endif
+}
+void launchMeanSelectorTU(const half* bias, bool biasT, int n, int stride, int heads, int topK,
+                          half* qMean, const half* kMean, float* rowLse, float* bMax, uint8_t* tileBad,
+                          uint32_t* spBuf, cudaStream_t stream) {
+  const int tiles = (n + 63) / 64;
+  const int rg4 = (n + 3) / 4;
+  if (heads != 4 || tiles < 4 || tiles > MAX_TILES || rg4 > MAX_RG4) return;
+  if (biasT) biasTileK<true><<<dim3(tiles, tiles, heads), 128, 0, stream>>>(bias, n, stride, tiles, rowLse, bMax, tileBad);
+  else       biasTileK<false><<<dim3(tiles, tiles, heads), 128, 0, stream>>>(bias, n, stride, tiles, rowLse, bMax, tileBad);
+  seerRg4MeanMaskK<<<rg4, 256, 0, stream>>>(n, tiles, topK, 2u, qMean, kMean, bMax, spBuf);
+}
+#endif
 void launchSelectorTU(const half* bias, bool biasT, int n, int stride, int heads,
                       half* qMean, uint16_t* kBox, float* rowLse, float* bMax, uint8_t* tileBad,
                       uint32_t* mask886, uint32_t* spBuf, cudaStream_t stream) {

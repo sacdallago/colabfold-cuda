@@ -1899,8 +1899,18 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
 #endif
                 const int bh = bHintMode();
                 p.bHint = (uint8_t)((bh >= 2 || (bh == 1 && p.approx && n >= 768)) ? 1 : 0);
+#if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
+                if (SPARSE_PASS && seerReady && GATE_OUT.sparseOk && p.approx &&
+                    p.rows == p.n && p.n >= LF_FL16_SEER_MIN_N && p.n <= seer::MAX_N && p.heads == 4 &&
+                    !qBias && !p.gate8 && ((p.n + BQ - 1) / BQ) >= 4 && ((p.n + BQ - 1) / BQ) <= 32) {
+                  uint32_t* sp = spBufDev();
+                  seer::launchMeanSelector(bias, p.biasT, p.n, stride, p.heads, sp, STREAM);
+                  p.spBuf = sp;
+                  p.spPrebuilt = true;
+                }
+#endif
 #if LF_FL16_4X2_BS
-                if (!launchStreamRows16_4x2BsTU(p, sms, last, rowHeads, STREAM, usePdl3))
+                if (p.spBuf || !launchStreamRows16_4x2BsTU(p, sms, last, rowHeads, STREAM, usePdl3))
 #endif
                   launchStreamRows16_4x4TU(p, sms, last, rowHeads, pl16.mode, pShift, STREAM, usePdl3);
               } else {
