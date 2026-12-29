@@ -13198,9 +13198,10 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         if (GATE_OUT.k8 && GATE_OUT.q8) {
           const PvHaccPlan pl8c = pvHaccPlan(n, heads, D, true, true);
           const bool s8LowC = flS8_400(n);
-          const bool use4x4C = (fl4x4Check > 0 || (fl4x4Check < 0 && fl4x3Check < 0 && (qt1Check == 13 || (n >= 961 && (qt1Check % 4) != 1) || s8LowC || (flS8_4x4_600() && n >= 577 && n <= 640) || s8New4(n) || s8Q4(n)))) &&
+          const bool sp8_600C = sp8_600Env() > 0 && sp8_600LenOk(n) && SPARSE_PASS && spModeEnv() == 2 && spLm64Env() <= 0 && lfmath::allowApprox2();
+          const bool use4x4C = (fl4x4Check > 0 || (fl4x4Check < 0 && fl4x3Check < 0 && (qt1Check == 13 || (n >= 961 && (qt1Check % 4) != 1) || s8LowC || (flS8_4x4_600() && n >= 577 && n <= 640) || sp8_600C || s8New4(n) || s8Q4(n)))) &&
                                fl4x3Check <= 0 && pl8c.mode == 3 && pl8c.use195 && pl8c.outScale() == 1.f &&
-                               (n >= 769 || s8LowC || (flS8_4x4_600() && n >= 577 && n <= 640) || s8New4(n)) && n <= flFastMax(true);
+                               (n >= 769 || s8LowC || (flS8_4x4_600() && n >= 577 && n <= 640) || sp8_600C || s8New4(n)) && n <= flFastMax(true);
           if (s8_4x2Check && use4x4C && v8tBuf && v8tL == n && kv8pOn(n) && pv8Level() >= 3) {
             const int rg4All = kv8pRows(n) >> 2;
             const size_t kvBytes = (size_t)4 * (size_t)rg4All * (size_t)tM * 16384u;
@@ -13893,8 +13894,10 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                   p.pv8t = true;
                 }
               };
-              const bool use4x4_8 = (fl4x4Env8 > 0 || (fl4x4Env8 < 0 && fl4x3Env8 < 0 && (qt1 == 13 || (n >= 961 && (qt1 % 4) != 1) || s8Low || (flS8_4x4_600() && n >= 577 && n <= 640) || s8New4(n) || s8Q4(n)))) &&
-                                    fl4x3Env8 <= 0 && pvHaccMode8 >= 1 && (n >= 769 || s8Low || (flS8_4x4_600() && n >= 577 && n <= 640) || s8New4(n)) && n <= flFastMax(true);
+              const bool sp8_600 = SPARSE_PASS && sp8_600Env() > 0 && spModeEnv() == 2 && spLm64Env() <= 0 && pvHaccMode8 == 3 &&
+                                   approxExpAllowed() && lfmath::allowApprox2() && sp8_600LenOk(n) && at == 0 && (int)r == n;
+              const bool use4x4_8 = (fl4x4Env8 > 0 || (fl4x4Env8 < 0 && fl4x3Env8 < 0 && (qt1 == 13 || (n >= 961 && (qt1 % 4) != 1) || s8Low || (flS8_4x4_600() && n >= 577 && n <= 640) || sp8_600 || s8New4(n) || s8Q4(n)))) &&
+                                    fl4x3Env8 <= 0 && pvHaccMode8 >= 1 && (n >= 769 || s8Low || (flS8_4x4_600() && n >= 577 && n <= 640) || sp8_600 || s8New4(n)) && n <= flFastMax(true);
               if (qPacked && !use4x4_8) { fprintf(stderr, "flash90: packed Q (AF3_Q_PACKED) has no reader for %d tokens\n", n); lfExit(1); }
               if (use4x4_8) {
                 PV_HACC_USED = true;
