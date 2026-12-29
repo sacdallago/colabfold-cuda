@@ -1630,7 +1630,13 @@ static int foldMain(int argc, char** argv) {
     // releaseScratch() before a batch's confidence head takes all of it (12+ seed x sample runs off one trunk came as
     // batches of ten and two, and the second batch's steps read the first's freed encoder and conditioning: NaN)
     DiffusionFold df;
-    AtExit dfGuard{ [&df] { if (df.graph) { cudaDeviceSynchronize(); cudaGraphExecDestroy(df.graph); df.graph = nullptr; } } };
+    AtExit dfGuard{ [&df] {
+      bool any = df.graph != nullptr;
+      for (auto& gs : df.graphDt) { if (gs.graph) any = true; }
+      if (any) cudaDeviceSynchronize();
+      if (df.graph) { cudaGraphExecDestroy(df.graph); df.graph = nullptr; }
+      for (auto& gs : df.graphDt) { if (gs.graph) { cudaGraphExecDestroy(gs.graph); gs.graph = nullptr; } }
+    } };
     const bool pairParked = !structural && dP == nullptr;
     auto prepare = [&] {
     df = prepareDiffusion(dS, dP, dTf, dSeq, nD, structural ? st.pair16 : TRUNK_PAIR16);
@@ -1688,6 +1694,7 @@ static int foldMain(int argc, char** argv) {
       MEM_PHASE = "diffusion";
       LEVER_FLOOR = 0;
       if (df.graph) { CK(cudaGraphExecDestroy(df.graph)); df.graph = nullptr; }
+      for (auto& gs : df.graphDt) { if (gs.graph) { CK(cudaGraphExecDestroy(gs.graph)); gs.graph = nullptr; } }
       if (!structural) {             // (the trunk's pair as the first batch's preparation read it: parked again where it was)
         if (pairParked && t.pair) parkToHost(t.pair, pairs * t.C * (TRUNK_PAIR16 ? 2 : 4));
         dP = t.pair;
@@ -2312,6 +2319,7 @@ static int foldMain(int argc, char** argv) {
     if (profiling) trace.stop(40);
     }
     if (df.graph) { CK(cudaGraphExecDestroy(df.graph)); df.graph = nullptr; }
+    for (auto& gs : df.graphDt) { if (gs.graph) { CK(cudaGraphExecDestroy(gs.graph)); gs.graph = nullptr; } }
     df.preSingle = df.preSnProj = nullptr;
     DIFF_BIAS_E8_ROWS5 = false;
     pvRedo = pvOverflow;

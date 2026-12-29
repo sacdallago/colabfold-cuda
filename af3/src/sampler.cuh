@@ -1048,6 +1048,41 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       for (int d = 0; d < 3; ++d) r[9 + d] = (float)normal();
     }
   }
+  static const int dtCacheStart = getenv("AF3_DT_CACHE_START") ? atoi(getenv("AF3_DT_CACHE_START")) : 0;
+  static const int dtCacheSched = getenv("AF3_DT_CACHE_SCHED") ? atoi(getenv("AF3_DT_CACHE_SCHED")) : 0;
+  auto dtCacheModeForStep = [&](int step) -> int {
+    if (dtCacheSched == 1) {
+      if (step >= 161) return ((step - 161) % 4 == 0) ? 1 : 2;
+      return 0;
+    }
+    if (dtCacheSched == 2) {
+      if (step >= 160) return ((step - 160) % 4 == 0) ? 1 : 2;
+      if (step >= 120) return ((step - 120) % 2 == 0) ? 1 : 2;
+      return 0;
+    }
+    if (dtCacheSched == 3) {
+      if (step >= 161) return ((step - 161) % 4 == 0) ? 1 : 2;
+      if (step >= 140) return ((step - 140) % 3 == 0) ? 1 : 2;
+      if (step >= 100) return ((step - 100) % 2 == 0) ? 1 : 2;
+      return 0;
+    }
+    return (dtCacheStart > 0 && step >= dtCacheStart) ? (((step - dtCacheStart) & 1) == 0 ? 1 : 2) : 0;
+  };
+  const bool dtCacheOn = (dtCacheSched >= 1 && dtCacheSched <= 3) || (dtCacheStart > 0);
+  if (dtCacheOn) {
+    for (int step = 1; step <= steps; ++step) {
+      if (dtCacheModeForStep(step) == 2) {
+        for (int k = 0; k < ns; ++k) {
+          float* r = rot.data() + ((size_t)(step - 1) * ns + k) * 12;
+          r[0] = 1.f; r[1] = 0.f; r[2] = 0.f;
+          r[3] = 0.f; r[4] = 1.f; r[5] = 0.f;
+          r[6] = 0.f; r[7] = 0.f; r[8] = 1.f;
+          r[9] = 0.f; r[10] = 0.f; r[11] = 0.f;
+        }
+      }
+    }
+  }
+  struct DtCacheReset { ~DtCacheReset() { DT_CACHE_MODE = 0; } } dtCacheReset;
   float* dX = scratch<float>("sample.x", all3);
   uint64_t* dSeeds = scratch<uint64_t>("sample.seeds", ns);
   CK(cudaMemcpyAsync(dSeeds, seeds.data(), ns * 8, cudaMemcpyHostToDevice, STREAM));
@@ -1068,7 +1103,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   // CUDA 12.4+ conditional graph while-loops are supported on sm_80+ (Ampere and newer).
   // (a Hopper card alone: on a B200, RTX PRO 6000, L40S and A100 the loop's steps take 0-2% longer than the graphs launched one
   //  by one, and its centroid, summed 128 atoms at a time, moves the last digits - 100 cases, eight models, 200-1,000 tokens)
-  const bool loopPath = hopperKernels() && dfOpt && GRAPHS && !STAGES && !FRAME_HOOK && opt.motifSlots.empty() &&
+  const bool loopPath = !dtCacheOn && hopperKernels() && dfOpt && GRAPHS && !STAGES && !FRAME_HOOK && opt.motifSlots.empty() &&
 #if LF_BOLTZ2_FORCE || LF_PHYS_GUIDE
                         // (the forced contacts step on the host between the denoiser and the update, which a
                         //  captured loop cannot do - as the motif path above cannot. boltz2 also sets `realign`)
@@ -1330,8 +1365,11 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
 #if LF_PHYS_GUIDE
   const auto pairwise = lf::force::readPairwise(atoms);
 #endif
+  static const int dtOdeFull = getenv("AF3_DT_ODE_FULL") ? atoi(getenv("AF3_DT_ODE_FULL")) : 0;
+  const float* dLast = nullptr;
   const float* pendingD = nullptr; float pendingCoef = 0.f;     // (the step before's Euler update, not yet applied)
   for (int step = 1; step <= steps; ++step) {
+    DT_CACHE_MODE = dtCacheOn ? dtCacheModeForStep(step) : 0;
     double previous = levels[step - 1], level = levels[step], tHat = tHats[step - 1];
     // Zero nominal churn stays zero after tHat is rounded to float32.
     double injected = (level > gammaMin && gamma0 != 0)
@@ -1342,7 +1380,10 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
 #if LF_DIFF_QK16_WIN
     qkGraphs.select(step >= qkFirst && step < qkAfter);
 #endif
-    const float* d = denoiseFn(dNoisy, (float)tHat, dLevels + step - 1);
+    const bool odeFullSkip = (dtOdeFull > 0) && (DT_CACHE_MODE == 2) && (injected == 0.0) && (dLast != nullptr);
+    const float* d = odeFullSkip ? dLast : denoiseFn(dNoisy, (float)tHat, dLevels + step - 1);
+    if (!odeFullSkip) dLast = d;
+    DT_CACHE_MODE = 0;
     if (step == 1 && STAGES) { CK(cudaStreamSynchronize(STREAM)); STAGE_MS.clear(); }
     if (!opt.motifSlots.empty() && tHat > opt.motifUntil) d = inpaintMotif(d, opt, atoms);
 #if LF_PHYS_GUIDE

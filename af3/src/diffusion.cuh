@@ -640,6 +640,7 @@ __device__ __forceinline__ uint32_t adaPk16(float a, float b) { const __half2 h 
 struct DtLastRes { const half* y; const half* g; int ld; int period; bool pending; const __nv_bfloat16* actBf; unsigned* f16Ovf; };   // (f16Ovf set: actBf holds f16 / 64, adaln_f16_90.cuh)
 inline LF_TLS DtLastRes DT_LAST_RES{};
 inline LF_TLS bool DT_DEFER_LAST = false;
+inline LF_TLS int DT_CACHE_MODE = 0;   // AF3_DT_CACHE_START / SCHED: 0=off, 1=save a_in + run DT + store delta, 2=skip DT + act += delta
 inline LF_TLS bool DT_PRE_ON = false;
 inline LF_TLS half *DT_PRE_GN = nullptr, *DT_PRE_GR = nullptr;
 // Ampere/Ada (sm_80..sm_89) BF16 evolving diffusion residual (dt.actBf) support (--approx only):
@@ -7438,6 +7439,12 @@ struct DiffusionFold {
   int n;
   EncoderOut enc; DecoderCache dec;
   cudaGraphExec_t graph = nullptr; const float* graphInput = nullptr; int calls = 0, graphNs = 0;
+  struct DtGraphSlot {
+    cudaGraphExec_t graph = nullptr;
+    const float *graphInput = nullptr, *eagerInput = nullptr;
+    int graphNs = 0, eagerNs = 0;
+    bool graphQkWin = false, eagerQkWin = false, eagerRan = false;
+  } graphDt[3];
 #if LF_DIFF_CLUSTER80 && defined(LF_AF3_MAIN_TU)
   int dcCalls = 0; bool dcRoomChecked = false, dcRoomOk = false;
 #endif
@@ -8153,7 +8160,7 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   // (only in the captured step: the eager first one times its GEMM kernels, alone on the card)
   // Form 2 needs the side stream only for noResidual blocks or the SM120 sample split.
   const bool wantSide = (forkOn & 1) || ((forkOn & 2) && (ccOf() == 120 || M.flag("diffusion.transformer.noResidual")));
-  const bool sideOk = sideForCapture(wantSide && DIFF_HALF && !tok && !needTap && sh::DLO < 0);
+  const bool sideOk = (DT_CACHE_MODE != 2) && sideForCapture(wantSide && DIFF_HALF && !tok && !needTap && sh::DLO < 0);
   const bool fork = (forkOn & 1) && sideOk;
   DT_FORK = (forkOn & 2) && sideOk;
   DT_FORK_PLAN = GRAPHS && !STAGES && (forkOn & 2) && DIFF_HALF && !tok && !needTap && sh::DLO < 0;
@@ -8176,8 +8183,28 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   }
   dtap("transformer.act", act, rp);
   const bool dec16 = DIFF_HALF && !needTap && !tok && perToken == 768 && dec16On();
-  const DtParts parts = tokenTransformer(act, cond.single, f.seqMask, n, dec16, sideOk, GRAPHS && !STAGES && forkOn != 0 && !(forkOn & 1) && !tok && !needTap && sh::DLO < 0,
-                                          f.preAsked);
+  float* dtCacheIn = nullptr;
+  float* dtCacheDelta = nullptr;
+  if (DT_CACHE_MODE == 1) {
+    dtCacheIn = scratch<float>("dt.cacheIn", rp);
+    dtCacheDelta = scratch<float>("dt.cacheDelta", rp);
+    CK(cudaMemcpyAsync(dtCacheIn, act, rp * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
+  } else if (DT_CACHE_MODE == 2) {
+    dtCacheDelta = scratch<float>("dt.cacheDelta", rp);
+  }
+  DtParts parts{};
+  if (DT_CACHE_MODE == 2) {
+    addK<<<blocks(rp), 256, 0, STREAM>>>(act, dtCacheDelta, rp);
+    parts.cut = NS;
+  } else {
+    parts = tokenTransformer(act, cond.single, f.seqMask, n, (DT_CACHE_MODE == 0) && dec16, sideOk,
+                             GRAPHS && !STAGES && forkOn != 0 && !(forkOn & 1) && !tok && !needTap && sh::DLO < 0, f.preAsked);
+    if (DT_CACHE_MODE == 1) {
+      CK(cudaMemcpyAsync(dtCacheDelta, act, rp * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
+      const float neg1 = -1.f;
+      CB(cublasSaxpy(H, (int)rp, &neg1, dtCacheIn, 1, dtCacheDelta, 1));
+    }
+  }
   DT_PHASE = 0; DT_FORK = DT_FORK_PLAN = false;
   stage("d.transformer");
   dtap("transformer.out", act, rows * perToken);
@@ -8276,6 +8303,30 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
     return denoiseCore(f, positionsNoisy, noiseLevel);
   }
 #endif
+  if (DT_CACHE_MODE > 0) {
+    auto& gs = f.graphDt[DT_CACHE_MODE];
+#if LF_DIFF_QK16_WIN
+    const bool qkWin = diffqk::active;
+#else
+    const bool qkWin = false;
+#endif
+    const bool newDtShape = !gs.eagerRan || positionsNoisy != gs.eagerInput || NS != gs.eagerNs || qkWin != gs.eagerQkWin;
+    const bool needDtGraph = !gs.graph || positionsNoisy != gs.graphInput || NS != gs.graphNs || qkWin != gs.graphQkWin;
+    if (!GRAPHS || STAGES || f.calls++ == 0 || (newDtShape && needDtGraph)) {
+      gs.eagerRan = true; gs.eagerInput = positionsNoisy; gs.eagerNs = NS; gs.eagerQkWin = qkWin;
+      return denoiseCore(f, positionsNoisy, noiseLevel);
+    }
+    if (needDtGraph) {
+      if (gs.graph) { CK(cudaGraphExecDestroy(gs.graph)); gs.graph = nullptr; }
+      pdlClearPack();
+      cudaGraph_t g = lfCaptureJobGraph(STREAM, [&] { denoiseCore(f, positionsNoisy, noiseLevel); });
+      CK(cudaGraphInstantiate(&gs.graph, g, 0));
+      CK(cudaGraphDestroy(g));
+      gs.graphInput = positionsNoisy; gs.graphNs = NS; gs.graphQkWin = qkWin;
+    }
+    CK(cudaGraphLaunch(gs.graph, STREAM));
+    return scratch<float>("dn.out", (size_t)f.n * (int)M.meta("batch.dense") * 3 * NS);
+  }
   const bool newShape = positionsNoisy != f.eagerInput || NS != f.eagerNs;
 #if LF_DIFF_CLUSTER80 && defined(LF_AF3_MAIN_TU)
   bool dcNeedRef = false;
