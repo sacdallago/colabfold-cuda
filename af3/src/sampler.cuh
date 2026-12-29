@@ -1057,7 +1057,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     }
     return (dtCacheStart > 0 && step >= dtCacheStart) ? (((step - dtCacheStart) & 1) == 0 ? 1 : 2) : 0;
   };
-  const bool dtCacheOn = (dtCacheSched >= 1 && dtCacheSched <= 3) || (dtCacheStart > 0);
+  const bool dtCacheOn = lfmath::allowReducedWork() && ((dtCacheSched >= 1 && dtCacheSched <= 3) || (dtCacheStart > 0));
   if (dtCacheOn) {
     for (int step = 1; step <= steps; ++step) {
       if (dtCacheModeForStep(step) == 2) {
@@ -1789,6 +1789,9 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   }
 #endif
   static const int dtOdeFull = getenv("AF3_DT_ODE_FULL") ? atoi(getenv("AF3_DT_ODE_FULL")) : 0;
+  static const int dtCacheTrace = getenv("AF3_DT_CACHE_TRACE") ? atoi(getenv("AF3_DT_CACHE_TRACE")) : 0;
+  int dtCntFull = 0, dtCntSave = 0, dtCntReuseDelta = 0, dtCntReuseOde = 0;
+  int dtFirstSave = 0, dtFirstReuseDelta = 0, dtFirstReuseOde = 0;
   const float* dLast = nullptr;
   for (int step = 1; step <= steps; ++step) {
     lfmath::DIFF_LATE_1A = isLate(step);
@@ -1804,6 +1807,12 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
         ? noiseScale * std::sqrt(std::max(0.0, tHat * tHat - previous * previous)) : 0.0;
     centroidAugmentNoise(dX, dNoisy, dMask, dC, dRot + (size_t)(step - 1) * ns * 12, dSeeds, ns, (uint32_t)step, (float)injected, atoms);
     const bool odeFullSkip = (dtOdeFull > 0) && (DT_CACHE_MODE == 2) && (injected == 0.0) && (dLast != nullptr);
+    if (dtCacheTrace > 0) {
+      if (odeFullSkip) { ++dtCntReuseOde; if (!dtFirstReuseOde) dtFirstReuseOde = step; }
+      else if (DT_CACHE_MODE == 2) { ++dtCntReuseDelta; if (!dtFirstReuseDelta) dtFirstReuseDelta = step; }
+      else if (DT_CACHE_MODE == 1) { ++dtCntSave; if (!dtFirstSave) dtFirstSave = step; }
+      else { ++dtCntFull; }
+    }
     const float* d = odeFullSkip ? dLast : denoiseFn(dNoisy, (float)tHat, dLevels + step - 1);
     if (!odeFullSkip) dLast = d;
     TOMA_ACTIVE = false;
@@ -1830,6 +1839,10 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     else
       eulerK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, d, (float)coef, all3);
   }
+  if (dtCacheTrace > 0)
+    fprintf(stderr, "AF3_DT_CACHE_TRACE on=%d sched=%d start=%d odeFull=%d steps=%d full=%d save=%d(first=%d) reuseDelta=%d(first=%d) reuseOde=%d(first=%d)\n",
+            (int)dtCacheOn, dtCacheSched, dtCacheStart, dtOdeFull, steps,
+            dtCntFull, dtCntSave, dtFirstSave, dtCntReuseDelta, dtFirstReuseDelta, dtCntReuseOde, dtFirstReuseOde);
   std::vector<float> positions = download(dX, all3);
   dumpTomaTrace(0, 1);
   return positions;
