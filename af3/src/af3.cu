@@ -1469,7 +1469,8 @@ static int foldMain(int argc, char** argv) {
           // the first int8 pass - is the captured one. Measured with AF3_CAPAT on C218: capture at 2 instead of 1 is level at 1,000)
           (!activeGraph && pass == 1 && tci8::measuring()) ||
           (!activeGraph && wantSpReuse && wantSpSel && remSpSel <= 1) ||
-          (fl90::spNrLastEnv(fp8TriHopper()) > 0 && wantSpReuse && wantSpSel && remSpSel <= 1) ||     // (#1269: its launch arguments are its own)
+          (fl90::spNrLastEnv(fp8TriHopper()) > 0 && (!fp8TriHopper() || t.n >= 769) && wantSpReuse && wantSpSel && remSpSel <= 1) ||     // (#1269: its launch arguments are its own)
+          (fl90::spLateDiffPasses(fp8TriHopper(), t.n) && wantSpReuse && wantSpSel) ||
           (!activeGraph && wantSpReuse && !wantSpSel && pass + 1 >= spHi) ||
           (!activeGraph && pass == 1 && pass + 1 <= lastPass && msaLate::wantPass(t, pass + 1, msaLateNormal) != msaLateNow) ||
           (!activeGraph && pass == lastPass && (fl90::spModeEnv() == 1 || fl90::spModeEnv() == 2 || fl90::spModeEnv() == 9) && fast && hopperKernels() && lfmath::allowApprox2() && spAllowedByMode && fl90::spLenOk(t.n, fp8TriHopper()) && recycleTolerance <= 0) ||

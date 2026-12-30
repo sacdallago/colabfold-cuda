@@ -161,6 +161,29 @@ inline int spThrLastEnv(bool is8) {
   return set ? ev : (is8 ? 0 : 90);
 }
 inline int spStagEnv()    { static const int v = getenv("AF3_FL_SP_STAG") ? atoi(getenv("AF3_FL_SP_STAG")) : 1; return v; }
+// Unforced-Universe U (1) / RD-KKT (2) selector mode + Non-Monotonic Spectral Valley / 2D (b,r) schedule (default 0 = off; -1 inherits baseline)
+inline int spRdModeEnv()     { static const int v = getenv("AF3_FL_SP_RD_MODE")   ? atoi(getenv("AF3_FL_SP_RD_MODE"))   : 0;   return v; }
+inline int spLateEnv()       { static const int v = getenv("AF3_FL_SP_LATE")      ? atoi(getenv("AF3_FL_SP_LATE"))      : 0;   return v; }
+inline int spLateS0Env()     { static const int v = getenv("AF3_FL_SP_LATE_S0")   ? atoi(getenv("AF3_FL_SP_LATE_S0"))   : 12;  return v; }
+inline int spLateS1Env()     { static const int v = getenv("AF3_FL_SP_LATE_S1")   ? atoi(getenv("AF3_FL_SP_LATE_S1"))   : 48;  return v; }
+inline int spLateES0Env()    { static const int v = getenv("AF3_FL_SP_LATE_ES0")  ? atoi(getenv("AF3_FL_SP_LATE_ES0"))  : 12;  return v; }
+inline int spLateEbfEnv()    { static const int v = getenv("AF3_FL_SP_LATE_EBF")  ? atoi(getenv("AF3_FL_SP_LATE_EBF"))  : -1;  return v; }
+inline int spLateEbtEnv()    { static const int v = getenv("AF3_FL_SP_LATE_EBT")  ? atoi(getenv("AF3_FL_SP_LATE_EBT"))  : -1;  return v; }
+inline int spLateEefEnv()    { static const int v = getenv("AF3_FL_SP_LATE_EEF")  ? atoi(getenv("AF3_FL_SP_LATE_EEF"))  : -1;  return v; }
+inline int spLateEetEnv()    { static const int v = getenv("AF3_FL_SP_LATE_EET")  ? atoi(getenv("AF3_FL_SP_LATE_EET"))  : -1;  return v; }
+inline int spLateRbfEnv()    { static const int v = getenv("AF3_FL_SP_LATE_RBF")  ? atoi(getenv("AF3_FL_SP_LATE_RBF"))  : 60;  return v; }
+inline int spLateRbtEnv()    { static const int v = getenv("AF3_FL_SP_LATE_RBT")  ? atoi(getenv("AF3_FL_SP_LATE_RBT"))  : -1;  return v; }
+inline int spLateRfEnv()     { static const int v = getenv("AF3_FL_SP_LATE_RF")   ? atoi(getenv("AF3_FL_SP_LATE_RF"))   : -1;  return v; }
+inline int spLateRtEnv()     { static const int v = getenv("AF3_FL_SP_LATE_RT")   ? atoi(getenv("AF3_FL_SP_LATE_RT"))   : -1;  return v; }
+inline int spLateVL1Env()    { static const int v = getenv("AF3_FL_SP_LATE_VL1")  ? atoi(getenv("AF3_FL_SP_LATE_VL1"))  : 24;  return v; }
+inline int spLateVL2Env()    { static const int v = getenv("AF3_FL_SP_LATE_VL2")  ? atoi(getenv("AF3_FL_SP_LATE_VL2"))  : 35;  return v; }
+inline int spLateVEEnv()     { static const int v = getenv("AF3_FL_SP_LATE_VE")   ? atoi(getenv("AF3_FL_SP_LATE_VE"))   : 42;  return v; }
+inline int spLateTermFEnv()  { static const int v = getenv("AF3_FL_SP_LATE_TF")   ? atoi(getenv("AF3_FL_SP_LATE_TF"))   : -1;  return v; }
+inline int spLateTermTEnv()  { static const int v = getenv("AF3_FL_SP_LATE_TT")   ? atoi(getenv("AF3_FL_SP_LATE_TT"))   : -1;  return v; }
+inline bool spLateDiffPasses(bool is8, int n) {
+  const int m = spLateEnv();
+  return is8 && spSoftEnv() && spModeEnv() == 2 && spLm64Env() <= 0 && !sp8_600On(n) && (m == 1 || m == 4);
+}
 // (a slot belongs to a block and a direction, not to a running count: a block held in its safe form is dense in some passes only)
 inline LF_TLS int SP_SLOT = -1;
 inline LF_TLS bool SP_CHOSEN[SP_SLOTS] = {};     // this fold's selectors have written the slot
@@ -11911,7 +11934,7 @@ extern "C" __attribute__((weak)) bool spSoftWgmmaSelect(
     int qLayout, int kInfo, int kvRg4, uint32_t* spBuf,
     int n, int heads, int spDiag, int minKeep,
     uint32_t shKey, uint32_t shAll, int poolPct, int thrPct,
-    float massFloor, float qkScale, bool is8, cudaStream_t stream, int nr, int stag);
+    float massFloor, float qkScale, bool is8, cudaStream_t stream, int nr, int stag, int rdMode);
 inline void launchSpSel(const Params& pIn, const void* qPtr, const void* kPtr, int qLayout, int kStrideInfo, bool is8) {
   if (spReuse()) {
     SP_SLOT = GATE_OUT.spKey;
@@ -11933,11 +11956,88 @@ inline void launchSpSel(const Params& pIn, const void* qPtr, const void* kPtr, i
   psSel.pv8Th = spTauEnv();
   psSel.scale = (float)spRowTilePctEnv() * 0.01f;
   // (#1269) two staggered rows in the last selection pass of the pairformer slots
-  const bool spLast2 = spNrLastEnv(is8) > 0 && spReuse() && SPARSE_SELECT_PASS && SP_REM_SEL == 1 && GATE_OUT.spKey >= 0 && GATE_OUT.spKey < SP_CONF_SLOT_BASE &&
+  const bool spLast2 = spNrLastEnv(is8) > 0 && (!is8 || pIn.n >= 769) && spReuse() && SPARSE_SELECT_PASS && SP_REM_SEL == 1 && GATE_OUT.spKey >= 0 && GATE_OUT.spKey < SP_CONF_SLOT_BASE &&
                        spSoftEnv() && psSel.tailE == 2 && spLm64Env() <= 0;
   const bool spLastStag = spLast2 && spStagEnv() > 0;
-  const int spThrUse = (spLast2 && spThrLastEnv(is8) > 0) ? spThrLastEnv(is8) : spThrEnv(is8, pIn.n);
-  if (getenv("AF3_FL_SP_NR_SHOW")) fprintf(stderr, "[SP_NR] slot %d rem %d last2 %d stag %d thr %d\n", (int)GATE_OUT.spKey, SP_REM_SEL, (int)spLast2, (int)spLastStag, spThrUse);
+  int spThrUse = (spLast2 && spThrLastEnv(is8) > 0) ? spThrLastEnv(is8) : spThrEnv(is8, pIn.n);
+  int spFloorUse = spFloorEnv(is8, pIn.n);
+  const bool spRdElig = is8 && spSoftEnv() && psSel.tailE == 2 && spLm64Env() <= 0 && !sp8_600On(pIn.n) &&
+                        GATE_OUT.spKey >= 0 && GATE_OUT.spKey < SP_CONF_SLOT_BASE;
+  const int spRdRaw = spRdElig ? spRdModeEnv() : 0;
+  const int spRdMode = (spRdRaw == 1 || spRdRaw == 2) ? spRdRaw : 0;
+  const int spLateMode = spRdElig ? spLateEnv() : 0;
+  if (spLateMode > 0) {
+    const int spBlk = (int)GATE_OUT.spKey >> 1;
+    const int s0 = spLateS0Env(), s1 = spLateS1Env();
+    auto lerpPos = [](int a, int b, int num, int den) -> int {
+      return (den > 0) ? ((a * (den - num) + b * num + den / 2) / den) : b;
+    };
+    auto evalRamp = [&](int bF, int bT, int eF, int eT, int rS0, int& outF, int& outT) {
+      outF = bF; outT = bT;
+      if (spBlk >= rS0 && spBlk < s1 && s1 > rS0) {
+        const int num = spBlk - rS0, den = (s1 - 1 > rS0) ? (s1 - 1 - rS0) : 1;
+        outF = lerpPos(bF, eF, num, den);
+        outT = lerpPos(bT, eT, num, den);
+      } else if (spBlk >= s1) {
+        outF = eF; outT = eT;
+      }
+    };
+    const bool isKkt = (spRdMode == 2);
+    const int eBF = spLateEbfEnv() >= 0 ? spLateEbfEnv() : spFloorUse;
+    const int eBT = spLateEbtEnv() >= 0 ? spLateEbtEnv() : (isKkt ? 150 : spThrUse);
+    const int eEF = spLateEefEnv() >= 0 ? spLateEefEnv() : (isKkt ? 60  : 55);
+    const int eET = spLateEetEnv() >= 0 ? spLateEetEnv() : (isKkt ? 200 : 145);
+    const int rBF = spLateRbfEnv();
+    const int rBT = spLateRbtEnv() >= 0 ? spLateRbtEnv() : (isKkt ? 180 : 110);
+    const int tF  = spLateTermFEnv() >= 0 ? spLateTermFEnv() : spFloorUse;
+    const int tT  = spLateTermTEnv() >= 0 ? spLateTermTEnv() : (isKkt ? 150 : spThrUse);
+    int flrOut = spFloorUse, thrOut = spThrUse;
+    if (spLateMode == 4) {
+      const bool isEarlyPass = !spReuse() || (SP_REM_SEL >= 2);
+      const int vL1 = spLateVL1Env(), vL2 = spLateVL2Env(), vE = spLateVEEnv();
+      const int vS0 = isEarlyPass ? spLateES0Env() : s0;
+      auto evalValley = [&](int bF, int bT, int vF, int vT, int endF, int endT, int& outF, int& outT) {
+        if (spBlk < vS0) {
+          outF = bF; outT = bT;
+        } else if (spBlk < vL1 && vL1 > vS0) {
+          outF = lerpPos(bF, vF, spBlk - vS0, vL1 - vS0);
+          outT = lerpPos(bT, vT, spBlk - vS0, vL1 - vS0);
+        } else if (spBlk <= vL2) {
+          outF = vF; outT = vT;
+        } else if (spBlk < vE && vE > vL2) {
+          outF = lerpPos(vF, endF, spBlk - vL2, vE - vL2);
+          outT = lerpPos(vT, endT, spBlk - vL2, vE - vL2);
+        } else {
+          outF = endF; outT = endT;
+        }
+      };
+      if (isEarlyPass) {
+        evalValley(eBF, eBT, eEF, eET, eBF, eBT, flrOut, thrOut);
+      } else {
+        const int vF = spLateRfEnv() >= 0 ? spLateRfEnv() : (isKkt ? 40  : 35);
+        const int vT = spLateRtEnv() >= 0 ? spLateRtEnv() : (isKkt ? 380 : 240);
+        evalValley(rBF, rBT, vF, vT, tF, tT, flrOut, thrOut);
+      }
+    } else if (spLateMode == 1) {
+      const bool isEarlyPass = !spReuse() || (SP_REM_SEL >= 2);
+      if (isEarlyPass) {
+        evalRamp(eBF, eBT, eEF, eET, spLateES0Env(), flrOut, thrOut);
+      } else {
+        const int rF = spLateRfEnv() >= 0 ? spLateRfEnv() : 40;
+        const int rT = spLateRtEnv() >= 0 ? spLateRtEnv() : (isKkt ? 380 : 210);
+        evalRamp(rBF, rBT, rF, rT, s0, flrOut, thrOut);
+      }
+    } else if (spLateMode == 2) {
+      const int rF = spLateRfEnv() >= 0 ? spLateRfEnv() : 45;
+      const int rT = spLateRtEnv() >= 0 ? spLateRtEnv() : (isKkt ? 220 : 165);
+      evalRamp(spFloorUse, isKkt ? eBT : spThrUse, rF, rT, s0, flrOut, thrOut);
+    }
+    if (flrOut < 1) flrOut = 1; else if (flrOut > 100) flrOut = 100;
+    if (thrOut < 0) thrOut = 0;
+    spFloorUse = flrOut;
+    spThrUse   = thrOut;
+  }
+  if (getenv("AF3_FL_SP_NR_SHOW")) fprintf(stderr, "[SP_NR] slot %d rem %d last2 %d stag %d thr %d flr %d rd %d\n", (int)GATE_OUT.spKey, SP_REM_SEL, (int)spLast2, (int)spLastStag, spThrUse, spFloorUse, spRdMode);
   auto runSelK = [&](auto btTag) {
     constexpr bool BTV = decltype(btTag)::value;
     auto kernel = streamRows_spSelK<BTV>;
@@ -11961,14 +12061,14 @@ inline void launchSpSel(const Params& pIn, const void* qPtr, const void* kPtr, i
               psSel.qBias, qPtr, kPtr, qLayout, kStrideInfo, kvRg4,
               reinterpret_cast<uint32_t*>(psSel.out), pIn.n, pIn.heads,
               psSel.tailHB, psSel.tailHA, (uint32_t)psSel.tailP, (uint32_t)psSel.tailTotS,
-              spPoolEnv(), spThrUse, (float)spFloorEnv(is8, pIn.n) * 0.01f, qkSc, is8, STREAM, spLast2 ? 2 : 1, spLastStag ? 1 : 0)) {
+              spPoolEnv(), spThrUse, (float)spFloorUse * 0.01f, qkSc, is8, STREAM, spLast2 ? 2 : 1, spLastStag ? 1 : 0, spRdMode)) {
         return;
       }
       const SpwLay sl = spwLay(pIn.n);
       static LF_TLS bool wReady = false;
       if (!wReady) { CK(cudaFuncSetAttribute(streamRows_spSoftK, cudaFuncAttributeMaxDynamicSharedMemorySize, 215040)); wReady = true; }
       trunkPdlLaunchMask<3>(trunkPdlMask(is8, pIn.n), streamRows_spSoftK, dim3((unsigned)(g8Cnt < 33 ? g8Cnt : 33), (unsigned)pIn.heads), dim3(512), (size_t)sl.total,
-                            psSel, qPtr, kPtr, qLayout, kStrideInfo, kvRg4, spPoolEnv(), spThrUse, (float)spFloorEnv(is8, pIn.n) * 0.01f, qkSc,
+                            psSel, qPtr, kPtr, qLayout, kStrideInfo, kvRg4, spPoolEnv(), spThrUse, (float)spFloorUse * 0.01f, qkSc,
                             spLast2 ? 2 : 1, spLastStag ? 1 : 0);
     } else trunkPdlLaunchMask<3>(trunkPdlMask(is8, pIn.n), streamRows_spMode2QkK,
                           dim3((unsigned)g8Cnt, (unsigned)pIn.heads), dim3(256), 0u,
