@@ -1363,7 +1363,7 @@ static int foldMain(int argc, char** argv) {
         const bool wantSp = spEligible && !wantTK && !(pass >= 2 && spGateDense) && ((spPassesSet || spMode == 2) ? (spHi > 0 && pass < spHi)
                                                                                    : ((hiEff > cr.first) ? wantC : (spHi > 0 && pass < spHi)));
         wantSpReuse = wantSp && fl90::spReuse();
-        const uint32_t spSelMask = fl90::spSelEnv(fp8TriHopper());
+        const uint32_t spSelMask = fl90::spSelEnv(fp8TriHopper(), t.n);
         wantSpSel = !wantSpReuse || (((spSelMask >> std::min(spPassIdx, 31)) & 1u) != 0u);
         if (wantSpReuse && wantSpSel) {
           for (int q = pass, idx = spPassIdx; q < spHi; ++q, ++idx)
@@ -1468,6 +1468,7 @@ static int foldMain(int argc, char** argv) {
           (!activeGraph && pass == 1 && tci8::measuring()) ||
           (!activeGraph && wantSpReuse && wantSpSel && remSpSel <= 1) ||
           (fl90::spNrLastEnv(fp8TriHopper()) > 0 && wantSpReuse && wantSpSel && remSpSel <= 1) ||     // (#1269: its launch arguments are its own)
+          (!fp8TriHopper() && fl90::spLate16Env() == 3 && t.n >= fl90::spLate16MinNEnv() && wantSpReuse && wantSpSel) ||
           (!activeGraph && wantSpReuse && !wantSpSel && pass + 1 >= spHi) ||
           (!activeGraph && pass == 1 && pass + 1 <= lastPass && msaLate::wantPass(t, pass + 1, msaLateNormal) != msaLateNow) ||
           (!activeGraph && pass == lastPass && (fl90::spModeEnv() == 1 || fl90::spModeEnv() == 2 || fl90::spModeEnv() == 9) && fast && hopperKernels() && lfmath::allowApprox2() && spAllowedByMode && fl90::spLenOk(t.n, fp8TriHopper()) && recycleTolerance <= 0) ||
