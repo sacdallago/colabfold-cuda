@@ -161,6 +161,17 @@ inline int spThrLastEnv(bool is8) {
   return set ? ev : (is8 ? 0 : 90);
 }
 inline int spStagEnv()    { static const int v = getenv("AF3_FL_SP_STAG") ? atoi(getenv("AF3_FL_SP_STAG")) : 1; return v; }
+// Block-adaptive dynamic TriAttn sparsity for 8-bit Pairformer trunk slots 0..95 (default OFF; fresh mask per block, MIN_N=769 & short-chain floors preserved).
+//   AF3_FL_SP_LATE=0 : off (byte-exact C363 default)
+//   AF3_FL_SP_LATE=1 : f65_ramp (b=2..11 F=65 T=95; smooth linear ramp b=12..47 -> F=45 T=165; keeps minKeep>=3 intact)
+//   AF3_FL_SP_LATE=2 : late24 conservative (b=2..23 untouched; b=24..47 F=55 T=125)
+//   AF3_FL_SP_LATE=3 : custom linear ramp over [LATE_START, LATE_END) from base to LATE_THR / LATE_FLOOR
+inline int spLateEnv()      { static const int v = getenv("AF3_FL_SP_LATE")       ? atoi(getenv("AF3_FL_SP_LATE"))       : 0;  return v; }
+inline int spLateStartEnv() { static const int v = getenv("AF3_FL_SP_LATE_START") ? atoi(getenv("AF3_FL_SP_LATE_START")) : -1; return v; }
+inline int spLateEndEnv()   { static const int v = getenv("AF3_FL_SP_LATE_END")   ? atoi(getenv("AF3_FL_SP_LATE_END"))   : 48; return v; }
+inline int spLateThrEnv()   { static const int v = getenv("AF3_FL_SP_LATE_THR")   ? atoi(getenv("AF3_FL_SP_LATE_THR"))   : -1; return v; }
+inline int spLateFloorEnv() { static const int v = getenv("AF3_FL_SP_LATE_FLOOR") ? atoi(getenv("AF3_FL_SP_LATE_FLOOR")) : -1; return v; }
+inline int spLateKEnv()     { static const int v = getenv("AF3_FL_SP_LATE_K")     ? atoi(getenv("AF3_FL_SP_LATE_K"))     : 3;  return v; }
 // (a slot belongs to a block and a direction, not to a running count: a block held in its safe form is dense in some passes only)
 inline LF_TLS int SP_SLOT = -1;
 inline LF_TLS bool SP_CHOSEN[SP_SLOTS] = {};     // this fold's selectors have written the slot
@@ -11894,8 +11905,46 @@ inline void launchSpSel(const Params& pIn, const void* qPtr, const void* kPtr, i
   const bool spLast2 = spNrLastEnv(is8) > 0 && spReuse() && SPARSE_SELECT_PASS && SP_REM_SEL == 1 && GATE_OUT.spKey >= 0 && GATE_OUT.spKey < SP_CONF_SLOT_BASE &&
                        spSoftEnv() && psSel.tailE == 2 && spLm64Env() <= 0;
   const bool spLastStag = spLast2 && spStagEnv() > 0;
-  const int spThrUse = (spLast2 && spThrLastEnv(is8) > 0) ? spThrLastEnv(is8) : spThrEnv(is8);
-  if (getenv("AF3_FL_SP_NR_SHOW")) fprintf(stderr, "[SP_NR] slot %d rem %d last2 %d stag %d thr %d\n", (int)GATE_OUT.spKey, SP_REM_SEL, (int)spLast2, (int)spLastStag, spThrUse);
+  int spThrUse = (spLast2 && spThrLastEnv(is8) > 0) ? spThrLastEnv(is8) : spThrEnv(is8);
+  int spFloorUse = spFloorEnv(is8);
+  const int spLateMode = (is8 && spSoftEnv() && psSel.tailE == 2 && spLm64Env() <= 0 &&
+                          GATE_OUT.spKey >= 0 && GATE_OUT.spKey < SP_CONF_SLOT_BASE) ? spLateEnv() : 0;
+  if (spLateMode > 0) {
+    const int spBlk = (int)GATE_OUT.spKey >> 1;
+    const int s1 = spLateEndEnv();
+    auto applyRamp = [&](int bF, int bT, int eF, int eT, int kL, int s0) {
+      if (bT > spThrUse) spThrUse = bT;
+      if (bF < spFloorUse) spFloorUse = bF;
+      if (spBlk >= s0 && spBlk < s1 && s1 > s0) {
+        const int num = spBlk - s0, den = (s1 - 1 > s0) ? (s1 - 1 - s0) : 1;
+        const int thrL = (spThrUse * (den - num) + eT * num + den / 2) / den;
+        const int flrL = (spFloorUse * (den - num) + eF * num + den / 2) / den;
+        if (thrL > spThrUse) spThrUse = thrL;
+        if (flrL < spFloorUse) spFloorUse = flrL;
+        if (kL > 0 && kL < psSel.tailHA) psSel.tailHA = kL;
+      }
+    };
+    if (spLateMode == 1) {
+      // Canonical f65_ramp: early blocks b=2..11 use F=65, T=95; b=12..47 ramp smoothly to F=45, T=165 (minKeep>=3 preserved).
+      const int s0 = spLateStartEnv() >= 0 ? spLateStartEnv() : 12;
+      applyRamp(65, 95, spLateFloorEnv() > 0 ? spLateFloorEnv() : 45, spLateThrEnv() > 0 ? spLateThrEnv() : 165, spLateKEnv(), s0);
+    } else if (spLateMode == 2) {
+      // Conservative late24: b=2..23 untouched; b=24..47 use F=55, T=125.
+      const int s0 = spLateStartEnv() >= 0 ? spLateStartEnv() : 24;
+      const int thrL = spLateThrEnv() > 0 ? spLateThrEnv() : 125;
+      const int flrL = spLateFloorEnv() > 0 ? spLateFloorEnv() : 55;
+      const int kL = spLateKEnv();
+      if (spBlk >= s0 && spBlk < s1) {
+        if (thrL > spThrUse) spThrUse = thrL;
+        if (flrL < spFloorUse) spFloorUse = flrL;
+        if (kL > 0 && kL < psSel.tailHA) psSel.tailHA = kL;
+      }
+    } else if (spLateMode == 3) {
+      const int s0 = spLateStartEnv() >= 0 ? spLateStartEnv() : 12;
+      applyRamp(spFloorUse, spThrUse, spLateFloorEnv() > 0 ? spLateFloorEnv() : 50, spLateThrEnv() > 0 ? spLateThrEnv() : 145, spLateKEnv(), s0);
+    }
+  }
+  if (getenv("AF3_FL_SP_NR_SHOW")) fprintf(stderr, "[SP_NR] slot %d rem %d last2 %d stag %d thr %d flr %d k %d\n", (int)GATE_OUT.spKey, SP_REM_SEL, (int)spLast2, (int)spLastStag, spThrUse, spFloorUse, psSel.tailHA);
   auto runSelK = [&](auto btTag) {
     constexpr bool BTV = decltype(btTag)::value;
     auto kernel = streamRows_spSelK<BTV>;
@@ -11919,14 +11968,14 @@ inline void launchSpSel(const Params& pIn, const void* qPtr, const void* kPtr, i
               psSel.qBias, qPtr, kPtr, qLayout, kStrideInfo, kvRg4,
               reinterpret_cast<uint32_t*>(psSel.out), pIn.n, pIn.heads,
               psSel.tailHB, psSel.tailHA, (uint32_t)psSel.tailP, (uint32_t)psSel.tailTotS,
-              spPoolEnv(), spThrUse, (float)spFloorEnv(is8) * 0.01f, qkSc, is8, STREAM, spLast2 ? 2 : 1, spLastStag ? 1 : 0)) {
+              spPoolEnv(), spThrUse, (float)spFloorUse * 0.01f, qkSc, is8, STREAM, spLast2 ? 2 : 1, spLastStag ? 1 : 0)) {
         return;
       }
       const SpwLay sl = spwLay(pIn.n);
       static LF_TLS bool wReady = false;
       if (!wReady) { CK(cudaFuncSetAttribute(streamRows_spSoftK, cudaFuncAttributeMaxDynamicSharedMemorySize, 215040)); wReady = true; }
       trunkPdlLaunchMask<3>(trunkPdlMask(is8, pIn.n), streamRows_spSoftK, dim3((unsigned)(g8Cnt < 33 ? g8Cnt : 33), (unsigned)pIn.heads), dim3(512), (size_t)sl.total,
-                            psSel, qPtr, kPtr, qLayout, kStrideInfo, kvRg4, spPoolEnv(), spThrUse, (float)spFloorEnv(is8) * 0.01f, qkSc,
+                            psSel, qPtr, kPtr, qLayout, kStrideInfo, kvRg4, spPoolEnv(), spThrUse, (float)spFloorUse * 0.01f, qkSc,
                             spLast2 ? 2 : 1, spLastStag ? 1 : 0);
     } else trunkPdlLaunchMask<3>(trunkPdlMask(is8, pIn.n), streamRows_spMode2QkK,
                           dim3((unsigned)g8Cnt, (unsigned)pIn.heads), dim3(256), 0u,
