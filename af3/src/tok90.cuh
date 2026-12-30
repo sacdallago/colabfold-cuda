@@ -8520,6 +8520,195 @@ __global__ void __launch_bounds__(32) tok90_spMaskK(const __grid_constant__ VtPa
 #endif
 }
 
+// 8-warp (256-thr, 1 warp/row, STACK:128->0) replacement for tok90_spMaskK (AF3_TOK_SPMASK_OPT=0|1|3).
+// OPT=1: exact original FP32 dot/exp2/sumE/tMass order (3.1-3.2x faster, REG:38 STACK:0).
+// OPT=3: 4x8 lane-parallel c keys (3 shuffles vs 20; 3.7-4.1x faster, REG:32 STACK:0).
+template <int OPT>
+__global__ void __launch_bounds__(256) tok90_spMaskOptK(const __grid_constant__ VtParams p, int forceLast) {
+#if LF_FL90
+  static_assert(OPT == 1 || OPT == 3, "tok90_spMaskOptK OPT");
+  extern __shared__ float smemF[];
+  float* sNorm = smemF;                                // 8 * 32 floats = 1024 B
+  float* tMass = smemF + 256;                          // 32 floats     =  128 B
+  int*   sBad  = reinterpret_cast<int*>(smemF + 288);  // 8 ints        =   32 B (total 1184 B <= 2048 B)
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int n = p.n;
+  const int tiles = (n + BK - 1) / BK;
+  const int item = (int)blockIdx.x;
+  if (tiles > 32) {
+    if (tid == 0) reinterpret_cast<uint32_t*>(p.out)[item] = ~0u;
+    return;
+  }
+  const int h0 = item / tiles, qt = item - h0 * tiles;
+  const half* bH = p.qkvg + (size_t)h0 * (size_t)n * (size_t)p.perH;
+  const uint8_t* qk8 = reinterpret_cast<const uint8_t*>(p.qBias);
+  auto decE4x2 = [](uint16_t p2) __attribute__((always_inline)) -> float2 {
+    uint32_t h2;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(p2));
+    return __half22float2(asH2(h2));
+  };
+  const int rBeg = qt * BQ, rEnd = (rBeg + BQ < n) ? (rBeg + BQ) : n;
+  const int rStart = (rBeg + 4 < rEnd) ? (rBeg + 4) : ((rBeg + rEnd) >> 1);
+  const int nRows = (rEnd > rStart) ? ((rEnd - rStart + 7) >> 3) : 0;
+  const int r = rStart + warp * 8;
+  if (warp < nRows) {
+    const half* rp = bH + (size_t)r * (size_t)p.perH;
+    float myTmx = -1e30f;
+    int badRow = 0;
+    if constexpr (OPT == 3) {
+      const int sg = lane >> 3;
+      const int sl = lane & 7;
+      float q0 = 0.f, q1 = 0.f, q2 = 0.f, q3 = 0.f, q4 = 0.f, q5 = 0.f;
+      if (qk8) {
+        const uint8_t* qBase = qk8 + (size_t)r * 2048u + (size_t)h0 * 64u + (size_t)sl * 6u;
+        float2 f0 = decE4x2(*reinterpret_cast<const uint16_t*>(qBase));
+        float2 f1 = decE4x2(*reinterpret_cast<const uint16_t*>(qBase + 2u));
+        float2 f2 = decE4x2(*reinterpret_cast<const uint16_t*>(qBase + 4u));
+        q0 = f0.x; q1 = f0.y; q2 = f1.x; q3 = f1.y; q4 = f2.x; q5 = f2.y;
+      }
+      for (int t = 0; t < tiles; ++t) {
+        const int cBeg = t * BK, cEnd = (cBeg + BK < n) ? (cBeg + BK) : n;
+        const int cStart = (cBeg + 8 < cEnd) ? (cBeg + 8) : ((cBeg + cEnd) >> 1);
+        const int c = cStart + sg * 16;
+        float dot = 0.f;
+        float bv = 0.f;
+        const bool okC = (c < cEnd);
+        if (okC) {
+          if (qk8) {
+            const uint8_t* kBase = qk8 + (size_t)c * 2048u + 1024u + (size_t)h0 * 64u + (size_t)sl * 6u;
+            float2 k0 = decE4x2(*reinterpret_cast<const uint16_t*>(kBase));
+            float2 k1 = decE4x2(*reinterpret_cast<const uint16_t*>(kBase + 2u));
+            float2 k2 = decE4x2(*reinterpret_cast<const uint16_t*>(kBase + 4u));
+            dot = ((q0 * k0.x + q1 * k0.y) + (q2 * k1.x + q3 * k1.y)) + (q4 * k2.x + q5 * k2.y);
+          }
+          bv = __half2float(rp[c]);
+        }
+        dot += __shfl_xor_sync(~0u, dot, 4);
+        dot += __shfl_xor_sync(~0u, dot, 2);
+        dot += __shfl_xor_sync(~0u, dot, 1);
+        float tmx = -1e30f;
+        if (okC) {
+          const float logit = dot + bv;
+          tmx = (!isfinite(logit)) ? NAN : logit;
+        }
+        float o1 = __shfl_xor_sync(~0u, tmx, 8);
+        tmx = (!isfinite(tmx) || !isfinite(o1)) ? NAN : (o1 > tmx ? o1 : tmx);
+        float o2 = __shfl_xor_sync(~0u, tmx, 16);
+        tmx = (!isfinite(tmx) || !isfinite(o2)) ? NAN : (o2 > tmx ? o2 : tmx);
+        if (lane == t) myTmx = tmx;
+      }
+    } else {
+      float q0 = 0.f, q1 = 0.f;
+      if (qk8 && lane < 24) {
+        const uint16_t qp = *reinterpret_cast<const uint16_t*>(qk8 + (size_t)r * 2048u + (size_t)h0 * 64u + (size_t)lane * 2u);
+        float2 qf = decE4x2(qp);
+        q0 = qf.x; q1 = qf.y;
+      }
+      for (int t = 0; t < tiles; ++t) {
+        const int cBeg = t * BK, cEnd = (cBeg + BK < n) ? (cBeg + BK) : n;
+        const int cStart = (cBeg + 8 < cEnd) ? (cBeg + 8) : ((cBeg + cEnd) >> 1);
+        float tmx = -1e30f;
+        for (int c = cStart; c < cEnd; c += 16) {
+          float dot = 0.f;
+          if (qk8 && lane < 24) {
+            const uint16_t kp = *reinterpret_cast<const uint16_t*>(qk8 + (size_t)c * 2048u + 1024u + (size_t)h0 * 64u + (size_t)lane * 2u);
+            float2 kf = decE4x2(kp);
+            dot = q0 * kf.x + q1 * kf.y;
+          }
+          for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(~0u, dot, off);
+          const float logit = dot + __half2float(rp[c]);
+          if (!isfinite(logit)) { tmx = NAN; }
+          else if (logit > tmx) { tmx = logit; }
+        }
+        if (lane == t) myTmx = tmx;
+      }
+    }
+    float rmx = (lane < tiles) ? myTmx : -1e30f;
+    for (int off = 16; off > 0; off >>= 1) {
+      const float o = __shfl_xor_sync(~0u, rmx, off);
+      rmx = (!isfinite(rmx) || !isfinite(o)) ? NAN : (o > rmx ? o : rmx);
+    }
+    if (!isfinite(rmx)) {
+      badRow = 1;
+      sNorm[warp * 32 + lane] = 0.f;
+    } else {
+      const float myE = (lane < tiles) ? exp2f(fmaxf(myTmx - rmx, -30.f)) : 0.f;
+      float sumE = 0.f;
+      for (int t = 0; t < tiles; ++t) {
+        const float et = __shfl_sync(~0u, myE, t);
+        if (lane == 0) sumE += et;
+      }
+      const float inv = __shfl_sync(~0u, (sumE > 0.f) ? (1.f / sumE) : 0.f, 0);
+      sNorm[warp * 32 + lane] = (lane < tiles) ? (myE * inv) : 0.f;
+    }
+    if (lane == 0) sBad[warp] = badRow;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    bool anyBad = false;
+    for (int w = 0; w < nRows; ++w) if (sBad[w]) anyBad = true;
+    if (anyBad) {
+      if (lane == 0) tMass[0] = NAN;
+    } else if (lane < tiles) {
+      float tm = 0.f;
+      for (int w = 0; w < nRows; ++w) tm += sNorm[w * 32 + lane];
+      tMass[lane] = tm;
+    } else {
+      tMass[lane] = 0.f;
+    }
+    __syncwarp();
+    if (lane == 0) {
+      if (!isfinite(tMass[0])) {
+        reinterpret_cast<uint32_t*>(p.out)[item] = (tiles >= 32) ? ~0u : ((1u << tiles) - 1u);
+        return;
+      }
+      const float massThr = p.scale;
+      const int diagR = p.c6;
+      const int minK = p.rem;
+      float totalM = 0.f;
+      for (int t = 0; t < tiles; ++t) totalM += tMass[t];
+      uint32_t mask = 0u;
+      float keptM = 0.f;
+      int keptN = 0;
+      if (forceLast) {
+        mask = (1u << (tiles - 1));
+        keptM = tMass[tiles - 1];
+        keptN = 1;
+        for (int t = 0; t < tiles - 1; ++t) {
+          const int d = (t >= qt) ? (t - qt) : (qt - t);
+          if (d <= diagR) { mask |= (1u << t); keptM += tMass[t]; ++keptN; }
+        }
+      } else {
+        if (diagR >= 0) {
+          for (int dt = -diagR; dt <= diagR; ++dt) {
+            const int t = qt + dt;
+            if (t >= 0 && t < tiles) mask |= (1u << t);
+          }
+        }
+        for (int t = 0; t < tiles; ++t) if (mask & (1u << t)) { keptM += tMass[t]; ++keptN; }
+      }
+      const float targetM = massThr * totalM;
+      while ((keptM < targetM || keptN < minK) && keptN < tiles) {
+        int bestT = -1; float bestV = -1.f;
+        for (int t = 0; t < tiles; ++t) {
+          if (!(mask & (1u << t)) && tMass[t] > bestV) { bestV = tMass[t]; bestT = t; }
+        }
+        if (bestT < 0) break;
+        mask |= (1u << bestT);
+        keptM += bestV;
+        ++keptN;
+      }
+      if (!mask) mask = 1u;
+      reinterpret_cast<uint32_t*>(p.out)[item] = mask;
+    }
+  }
+#else
+  (void)p; (void)forceLast;
+#endif
+}
+
 template <bool E8, int LAST_W, bool QK8 = false, bool PV8_E5 = false, bool TOK_SP = false>
 __global__ void __launch_bounds__(Lay7WgVT::THREADS, 1) tok90_7wg600_pv8tK(const __grid_constant__ VtParams p) {
 #if LF_FL90
@@ -12666,14 +12855,15 @@ __global__ void __launch_bounds__(Lay6Wg2qVT::THREADS, 1) tok90_6wg2q_pv8tK(cons
 // (claude, #1351) Key-tile skipping in the token attention widens bonds 3-5x when it runs in the fine-noise steps. AF3_TOK_SP_LATE: 0 (default)
 // = high-noise steps only (the same "late" as the f16 y of AF3_DIFF_Y8_LBLK: from the Q / K window on, or below 8.2 A), 1 = every step.
 // Default AF3_TOK_SP=1 in approx=2 sparse mode (AF3_FL_SP_MODE != 0), 0 in dense (AF3_FL_SP_MODE=0) or lower approx levels.
-inline int tokSpEnvVal() {
+inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
+  auto tokSpEnvVal = []() -> int {
   static const int explicitVal = getenv("AF3_TOK_SP") ? atoi(getenv("AF3_TOK_SP")) : -1;
   if (explicitVal >= 0) return explicitVal;
   if (!lfmath::allowApprox2()) return 0;
   static const int spMode = getenv("AF3_FL_SP_MODE") ? atoi(getenv("AF3_FL_SP_MODE")) : 2;
   return spMode != 0 ? 1 : 0;
-}
-inline bool tokSpStepOn() {
+  };
+  auto tokSpStepOn = []() -> bool {
   // Unconditional whole-job veto under --toma so merged/full steps never share stale masks (ChatGPT).
   if (lfmath::allowToma()) return false;
   static const int late = getenv("AF3_TOK_SP_LATE") ? atoi(getenv("AF3_TOK_SP_LATE")) : 0;
@@ -12681,8 +12871,7 @@ inline bool tokSpStepOn() {
   static const int winVeto = getenv("AF3_TOK_SP_WIN_VETO") ? atoi(getenv("AF3_TOK_SP_WIN_VETO")) : 0;
   if (winVeto > 0 && lfmath::DIFF_QKVG8_WIN) return false;
   return !(lfmath::DTRIM_LATE || lfmath::DIFF_FINE_8A || lfmath::DIFF_LATE_1A);
-}
-inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
+  };
   const size_t W = (size_t)heads * D;
   const int sms = tokDeviceSms();
   Params p{};
@@ -12809,7 +12998,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
                 mp.scale = tokSpTau7v;
                 mp.c6 = tokSpDiag7v;
                 mp.rem = tokSpMinK7v;
-                tok90_spMaskK<<<dim3((unsigned)(heads * QT)), dim3(32), 2048, STREAM>>>(mp, 0);
+                { static const int spmOpt = getenv("AF3_TOK_SPMASK_OPT") ? atoi(getenv("AF3_TOK_SPMASK_OPT")) : 0; if (spmOpt == 1) tok90_spMaskOptK<1><<<dim3((unsigned)(heads * QT)), dim3(256), 2048, STREAM>>>(mp, 0); else if (spmOpt == 3) tok90_spMaskOptK<3><<<dim3((unsigned)(heads * QT)), dim3(256), 2048, STREAM>>>(mp, 0); else tok90_spMaskK<<<dim3((unsigned)(heads * QT)), dim3(32), 2048, STREAM>>>(mp, 0); }
                 builtMask = true;
               }
               pv.qkvg = reinterpret_cast<const half*>(mask);
@@ -12893,7 +13082,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
                 mp.scale = tokSpTau62;
                 mp.c6 = tokSpDiag62;
                 mp.rem = tokSpMinK62;
-                tok90_spMaskK<<<dim3((unsigned)(heads * QT)), dim3(32), 2048, STREAM>>>(mp, 0);
+                { static const int spmOpt = getenv("AF3_TOK_SPMASK_OPT") ? atoi(getenv("AF3_TOK_SPMASK_OPT")) : 0; if (spmOpt == 1) tok90_spMaskOptK<1><<<dim3((unsigned)(heads * QT)), dim3(256), 2048, STREAM>>>(mp, 0); else if (spmOpt == 3) tok90_spMaskOptK<3><<<dim3((unsigned)(heads * QT)), dim3(256), 2048, STREAM>>>(mp, 0); else tok90_spMaskK<<<dim3((unsigned)(heads * QT)), dim3(32), 2048, STREAM>>>(mp, 0); }
                 builtMask = true;
               }
               pv.qkvg = reinterpret_cast<const half*>(mask);
@@ -12987,7 +13176,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
                 pm.scale = tokSpTau;
                 pm.c6 = tokSpDiag;
                 pm.rem = tokSpMinK;
-                tok90_spMaskK<<<dim3((unsigned)(heads * QT)), dim3(32), 2048, STREAM>>>(pm, 1);
+                { static const int spmOpt = getenv("AF3_TOK_SPMASK_OPT") ? atoi(getenv("AF3_TOK_SPMASK_OPT")) : 0; if (spmOpt == 1) tok90_spMaskOptK<1><<<dim3((unsigned)(heads * QT)), dim3(256), 2048, STREAM>>>(pm, 1); else if (spmOpt == 3) tok90_spMaskOptK<3><<<dim3((unsigned)(heads * QT)), dim3(256), 2048, STREAM>>>(pm, 1); else tok90_spMaskK<<<dim3((unsigned)(heads * QT)), dim3(32), 2048, STREAM>>>(pm, 1); }
                 builtMask = true;
               }
               pv.qkvg = reinterpret_cast<const half*>(mask);
