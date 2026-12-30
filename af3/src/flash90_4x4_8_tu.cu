@@ -1967,6 +1967,137 @@ void launchD64MeanSelectorTU(const half* qkvg, const half* bias, int n, int rows
 }
 #endif
 #endif
+#if LF_FL64_SEER_PACK != 0
+// Packed D=64 8-bit SeerAttention selector (Chai-1, H=4, D=64, L=961..2047, whole pair):
+// reads contiguous E4M3 Q8 [n][n][512] and 64B-swizzled E4M3 K8 from gin256K<8,1,PACK>'s kvPack,
+// checking every token for E4M3 NaN (0x7f) while computing exact 100% tile means in 16.5 KiB SMEM.
+__global__ void __launch_bounds__(256, 3) seerD64PackMeanMaskK(
+    const uint8_t* __restrict__ q8,
+    const uint8_t* __restrict__ kvPack,
+    int n, int tiles, int topK, uint32_t spDiag,
+    uint64_t chainFloor, float qScale,
+    const float* __restrict__ bMax,
+    uint32_t* __restrict__ spBuf) {
+#if LF_FL90
+  const int g = blockIdx.x, h = blockIdx.y;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int r0 = g * 4, rEnd = min(n, r0 + 4);
+  constexpr size_t jStrideB = 512u; // 2 * W = 2 * (4 * 64)
+  const size_t rowStrideB = (size_t)n * jStrideB;
+  __shared__ half sQ[MAX_TILES16][64];
+  __shared__ half sK[MAX_TILES16][64 + 2];
+  bool badInput = false;
+  for (int t = warp; t < tiles; t += 8) {
+    const int jStart = t * 64, jLen = min(64, n - jStart);
+    float sq0 = 0.f, sq1 = 0.f, sk0 = 0.f, sk1 = 0.f;
+    int cnt = 0;
+    const int c0Hi = lane & 48, c1Hi = (lane + 32) & 48, cLo = lane & 15;
+    for (int r = r0; r < rEnd; ++r) {
+      const uint8_t* qr = q8 + (size_t)r * rowStrideB + (size_t)jStart * jStrideB + (size_t)h * 64u + (size_t)lane;
+      const uint8_t* kBlk = kvPack + (((size_t)(r >> 1) * (size_t)tiles + (size_t)t) * 4u + (size_t)h) * 16384u
+                                   + (size_t)(r & 1) * 4096u;
+#pragma unroll 1
+      for (int tok = 0; tok < jLen; ++tok) {
+        const uint8_t qb0 = qr[(size_t)tok * jStrideB];
+        const uint8_t qb1 = qr[(size_t)tok * jStrideB + 32u];
+        const int sw = ((tok >> 1) & 3) << 4;
+        const uint8_t kb0 = kBlk[tok * 64 + (c0Hi ^ sw) + cLo];
+        const uint8_t kb1 = kBlk[tok * 64 + (c1Hi ^ sw) + cLo];
+        if (((qb0 & 0x7fu) == 0x7fu) || ((qb1 & 0x7fu) == 0x7fu) ||
+            ((kb0 & 0x7fu) == 0x7fu) || ((kb1 & 0x7fu) == 0x7fu)) {
+          badInput = true;
+        }
+        sq0 += e4m3ToF(qb0);
+        sq1 += e4m3ToF(qb1);
+        sk0 += e4m3ToF(kb0);
+        sk1 += e4m3ToF(kb1);
+        ++cnt;
+      }
+    }
+    const float inv = (cnt > 0) ? (1.f / (float)cnt) : 0.f;
+    sQ[t][lane]      = __float2half_rn(sq0 * (inv * qScale));
+    sQ[t][lane + 32] = __float2half_rn(sq1 * (inv * qScale));
+    sK[t][lane]      = __float2half_rn(sk0 * inv);
+    sK[t][lane + 32] = __float2half_rn(sk1 * inv);
+  }
+  const bool denseGroup = __syncthreads_or(badInput) != 0;
+  uint64_t* itemMask = reinterpret_cast<uint64_t*>(spBuf + 16);
+  const size_t maskBase = (size_t)(g * 4 + h) * (size_t)MAX_TILES16;
+  const uint64_t fullM = (tiles >= 64) ? ~0ull : ((1ull << tiles) - 1ull);
+  const int kWant = min(max(topK, 3), tiles);
+  auto scoreTile = [&](int qt, int kt) __attribute__((always_inline)) -> float {
+    if (kt >= tiles) return -1e30f;
+    const half* qP = &sQ[qt][0];
+    const half* kP = &sK[kt][0];
+    float dot = 0.f;
+#pragma unroll
+    for (int d = 0; d < 64; ++d) {
+      dot = fmaf(__half2float(qP[d]), __half2float(kP[d]), dot);
+    }
+    const float bm = bMax[(h * MAX_TILES16 + qt) * MAX_TILES16 + kt];
+    return (isfinite(dot) && isfinite(bm)) ? (dot + bm) : 1e30f;
+  };
+  for (int qt = warp; qt < tiles; qt += 8) {
+    uint64_t m = 0ull;
+    if (denseGroup || kWant >= tiles) {
+      m = fullM;
+    } else {
+      float rem0 = scoreTile(qt, lane);
+      float rem1 = scoreTile(qt, lane + 32);
+      for (int sel = 0; sel < kWant; ++sel) {
+        float bestV = (rem1 > rem0) ? rem1 : rem0;
+        int bestI = (rem1 > rem0) ? (lane + 32) : lane;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+          const float ov = __shfl_xor_sync(0xffffffffu, bestV, o);
+          const int oi = __shfl_xor_sync(0xffffffffu, bestI, o);
+          if (ov > bestV || (ov == bestV && oi < bestI)) { bestV = ov; bestI = oi; }
+        }
+        if (bestV >= 1e29f) { m = fullM; break; }
+        if (bestV <= -1e29f) break;
+        m |= (1ull << bestI);
+        if (lane == bestI) rem0 = -1e30f;
+        if (lane + 32 == bestI) rem1 = -1e30f;
+      }
+      if (spDiag & 1u) {
+        m |= (1ull << qt);
+        if (spDiag & 4u) {
+          if (qt > 0) m |= (1ull << (qt - 1));
+          if (qt + 1 < tiles) m |= (1ull << (qt + 1));
+        }
+      }
+      m = (m | chainFloor) & fullM;
+      if (__popcll(m) < 3) { m = (m | 7ull) & fullM; }
+    }
+    if (lane == 0) { itemMask[maskBase + (size_t)qt] = m; }
+  }
+  if (blockIdx.x == 0 && blockIdx.y == 0 && tid == 0) {
+    spBuf[0] = 3u;
+    spBuf[1] = spDiag;
+    spBuf[2] = (uint32_t)tiles;
+    spBuf[3] = 4u;
+    spBuf[4] = 0u;
+    spBuf[5] = (uint32_t)n;
+#pragma unroll
+    for (int z = 6; z < 16; ++z) spBuf[z] = 0u;
+  }
+#else
+  (void)q8; (void)kvPack; (void)n; (void)tiles; (void)topK;
+  (void)spDiag; (void)chainFloor; (void)qScale; (void)bMax; (void)spBuf;
+#endif
+}
+
+void launchD64PackMeanSelectorTU(const uint8_t* q8, const uint8_t* kvPack, const half* bias,
+                                 int n, int stride, int heads, int topK, uint64_t chainFloor,
+                                 float qScale, float* bMax, uint32_t* spBuf, cudaStream_t stream) {
+  const int tiles = (n + 63) / 64;
+  const int rg4 = (n + 3) / 4;
+  if (heads != 4 || tiles < 4 || tiles > MAX_TILES16 || rg4 < 1 || rg4 > MAX_RG4_16) return;
+  biasMaxTile16K<false><<<dim3(tiles, tiles, heads), 128, 0, stream>>>(bias, n, stride, bMax);
+  seerD64PackMeanMaskK<<<dim3(rg4, 4), 256, 0, stream>>>(
+      q8, kvPack, n, tiles, topK, 2u, chainFloor, qScale, bMax, spBuf);
+}
+#endif
 void launchSelectorTU(const half* bias, bool biasT, int n, int stride, int heads,
                       half* qMean, uint16_t* kBox, float* rowLse, float* bMax, uint8_t* tileBad,
                       uint32_t* mask886, uint32_t* spBuf, cudaStream_t stream) {

@@ -314,7 +314,7 @@ __host__ __device__ inline Items itemsOf(int n, int rows, int heads, bool pair) 
   return it;
 }
 
-template <bool F8, int LAST, bool PAIR>
+template <bool F8, int LAST, bool PAIR, bool SPARSE = false>
 __global__ void __launch_bounds__(640, 1) stream64x4x2K(const __grid_constant__ Params p) {
 #if LF_FL90
   using L = Lay<F8, PAIR>;
@@ -352,6 +352,10 @@ __global__ void __launch_bounds__(640, 1) stream64x4x2K(const __grid_constant__ 
     const unsigned grp = (unsigned)item / (unsigned)it.per;
     int qi = item - (int)grp * it.per;
     const int sg = (int)(grp / (unsigned)heads); h = (int)grp - sg * heads;
+    if constexpr (SPARSE) {
+      h = (h + sg) % heads;
+      qi = (qi + sg) % it.per;
+    }
     if constexpr (PAIR) {
       const int row = it.quads + it.trip;
       row0 = 4 * sg;
@@ -361,6 +365,47 @@ __global__ void __launch_bounds__(640, 1) stream64x4x2K(const __grid_constant__ 
     kind = qi < it.quads ? 4 : 3;
     q0 = 4 * qi * BQ;
     return true;
+  };
+  auto getItemMask = [&](int q0, int row0, int h, int kind) -> uint64_t {
+    if constexpr (!SPARSE) { return ~0ull; }
+    const uint32_t* buf = p.spBuf;
+    const int qt0 = q0 >> 6;
+    const uint64_t fullM = (tiles >= 64) ? ~0ull : ((1ull << tiles) - 1ull);
+    if ((unsigned)row0 >= (unsigned)p.rows) return 7ull & fullM;
+    if (!buf || heads != 4 || tiles > 64 || (unsigned)h >= 4u || (unsigned)qt0 >= (unsigned)tiles ||
+        buf[0] != 3u || buf[2] != (uint32_t)tiles || buf[3] != 4u) return fullM;
+    const uint32_t spDiag = buf[1];
+    const int chunkRow0 = (int)buf[4];
+    const uint64_t* buf64 = reinterpret_cast<const uint64_t*>(buf + 16);
+    const uint32_t g = (uint32_t)(row0 >> 2);
+    const uint64_t* base = buf64 + ((((size_t)g * 4u + (size_t)h) << 6) + (size_t)qt0);
+    uint64_t m = 0ull;
+    const int nq = (kind == 2) ? 2 : kind;
+#pragma unroll 1
+    for (int i = 0; i < nq && qt0 + i < qt; ++i) m |= base[i];
+    if constexpr (PAIR) {
+      if (kind == 2 && row0 + 2 < p.rows) {
+        const uint32_t g2 = (uint32_t)((row0 + 2) >> 2);
+        if (g2 != g) {
+          const uint64_t* base2 = buf64 + ((((size_t)g2 * 4u + (size_t)h) << 6) + (size_t)qt0);
+#pragma unroll 1
+          for (int i = 0; i < 2 && qt0 + i < qt; ++i) m |= base2[i];
+        }
+      }
+    }
+    if (spDiag & 2u) {
+      const int rt = (chunkRow0 + row0) >> 6;
+      if (rt >= 0 && rt < tiles) m |= (1ull << rt);
+      if constexpr (PAIR) {
+        if (kind == 2 && row0 + 2 < p.rows) {
+          const int rt2 = (chunkRow0 + row0 + 2) >> 6;
+          if (rt2 >= 0 && rt2 < tiles) m |= (1ull << rt2);
+        }
+      }
+    }
+    m &= fullM;
+    if (__popcll(m) < 3) m = (m | 7ull) & fullM;
+    return m;
   };
   if (wg == 4) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory");
@@ -398,8 +443,18 @@ __global__ void __launch_bounds__(640, 1) stream64x4x2K(const __grid_constant__ 
         const bool two = PAIR && kind == 2;
         if (kind != 2 || two) tma3(qd + 2 * Q_TILE, F8 ? &p.mq8 : &p.mq, qFull + qs, h * 64, two ? q0 : q0 + 2 * BQ, two ? row0 + 2 : row0);
         if (kind != 3) tma3(qd + 3 * Q_TILE, F8 ? &p.mq8 : &p.mq, qFull + qs, h * 64, two ? q0 + BQ : q0 + 3 * BQ, two ? row0 + 2 : row0);
+        if constexpr (SPARSE) {
+          uint64_t rem = getItemMask(q0, row0, h, kind);
 #pragma unroll 1
-        for (int t = 0; t < tiles; ++t) stage(t);
+          while (rem) {
+            const int t = __ffsll((long long)rem) - 1;
+            rem &= rem - 1ull;
+            stage(t);
+          }
+        } else {
+#pragma unroll 1
+          for (int t = 0; t < tiles; ++t) stage(t);
+        }
       }
     }
     return;
@@ -417,8 +472,9 @@ __global__ void __launch_bounds__(640, 1) stream64x4x2K(const __grid_constant__ 
     const int qs = QS == 2 ? k & 1 : 0; const uint32_t qPh = (uint32_t)(QS == 2 ? k >> 1 : k) & 1u;
     barWait(qFull + qs, qPh);
     if (kind == 3 && wg == 3) {
+      const int nRun = SPARSE ? (int)__popcll(getItemMask(q0, row0, h, kind)) : tiles;
 #pragma unroll 1
-      for (int t = 0; t < tiles; ++t, ++u) {
+      for (int t = 0; t < nRun; ++t, ++u) {
         const int s = (int)(u % NST);
         barWait(full + s, (u / NST) & 1u);
         __syncwarp(); if (lane == 0) barArrive(empty + s);
@@ -436,7 +492,7 @@ __global__ void __launch_bounds__(640, 1) stream64x4x2K(const __grid_constant__ 
     __half2 th0 = __float2half2_rn(-65504.f), th1 = __float2half2_rn(-65504.f);
     uint32_t bf0 = 0u, bf1 = 0u, ovf = 0u, carry[16], next[16];
     int s = (int)(u % NST); uint32_t ph = (u / NST) & 1u;
-    auto step = [&](int t, auto firstTag, auto nTag, auto lastTag, auto moreTag, auto nwTag, auto nwLastTag) {
+    auto step = [&](int t, int tNext, auto firstTag, auto nTag, auto lastTag, auto moreTag, auto nwTag, auto nwLastTag) {
       constexpr int N = decltype(nTag)::value, NW = decltype(nwTag)::value;
       constexpr bool FIRST = decltype(firstTag)::value, CLAST = decltype(lastTag)::value, MORE = decltype(moreTag)::value;
       const uint32_t so = (uint32_t)s * STG;
@@ -452,7 +508,7 @@ __global__ void __launch_bounds__(640, 1) stream64x4x2K(const __grid_constant__ 
         int ns = s + 1; uint32_t nph = ph; if (ns == NST) { ns = 0; nph ^= 1u; }
         barWait(full + ns, nph);
         const uint32_t no = (uint32_t)ns * STG;
-        loadBias<NW, decltype(nwLastTag)::value>(bA + no, t + 1, n, tig, carry);
+        loadBias<NW, decltype(nwLastTag)::value>(bA + no, tNext, n, tig, carry);
         issueQK<F8, NW>(qA, kA + no, carry);
         asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
         a1.fence();
@@ -466,16 +522,57 @@ __global__ void __launch_bounds__(640, 1) stream64x4x2K(const __grid_constant__ 
     };
     using T = std::true_type; using F = std::false_type;
     using I64 = std::integral_constant<int, 64>; using IL = std::integral_constant<int, LAST>;
-    barWait(full + s, ph);
-    loadBias<64, false>(bA + (uint32_t)s * STG, 0, n, tig, carry);
-    issueQK<F8, 64>(qA, kA + (uint32_t)s * STG, carry);
-    wgWait0(); fenceR(carry);
-    step(0, T{}, I64{}, F{}, T{}, I64{}, F{});
+    if constexpr (SPARSE) {
+      uint64_t rem = getItemMask(q0, row0, h, kind);
+      const int nRun = (int)__popcll(rem);
+      auto popTile = [&]() -> int { const int t = __ffsll((long long)rem) - 1; rem &= rem - 1ull; return t; };
+      int tCur = popTile();
+      int tNext = popTile();
+      barWait(full + s, ph);
+      loadBias<64, false>(bA + (uint32_t)s * STG, tCur, n, tig, carry);
+      issueQK<F8, 64>(qA, kA + (uint32_t)s * STG, carry);
+      wgWait0(); fenceR(carry);
+      if (nRun == 3) {
+        const int tLast = popTile();
+        step(tCur, tNext, T{}, I64{}, F{}, T{}, I64{}, F{});
+        if (LAST != 64 && tLast == tiles - 1) {
+          step(tNext, tLast, F{}, I64{}, F{}, T{}, IL{}, T{});
+          step(tLast, tLast, F{}, IL{}, T{}, F{}, IL{}, T{});
+        } else {
+          step(tNext, tLast, F{}, I64{}, F{}, T{}, I64{}, F{});
+          step(tLast, tLast, F{}, I64{}, F{}, F{}, I64{}, F{});
+        }
+      } else {
+        step(tCur, tNext, T{}, I64{}, F{}, T{}, I64{}, F{});
+        tCur = tNext;
+        tNext = popTile();
 #pragma unroll 1
-    for (int t = 1; t < tiles - 2; ++t) step(t, F{}, I64{}, F{}, T{}, I64{}, F{});
-    step(tiles - 2, F{}, I64{}, F{}, T{}, IL{}, T{});
-    step(tiles - 1, F{}, IL{}, T{}, F{}, IL{}, T{});
-    u += tiles;
+        for (int i = 1; i < nRun - 2; ++i) {
+          step(tCur, tNext, F{}, I64{}, F{}, T{}, I64{}, F{});
+          tCur = tNext;
+          tNext = popTile();
+        }
+        if (LAST != 64 && tNext == tiles - 1) {
+          step(tCur, tNext, F{}, I64{}, F{}, T{}, IL{}, T{});
+          step(tNext, tNext, F{}, IL{}, T{}, F{}, IL{}, T{});
+        } else {
+          step(tCur, tNext, F{}, I64{}, F{}, T{}, I64{}, F{});
+          step(tNext, tNext, F{}, I64{}, F{}, F{}, I64{}, F{});
+        }
+      }
+      u += (uint32_t)nRun;
+    } else {
+      barWait(full + s, ph);
+      loadBias<64, false>(bA + (uint32_t)s * STG, 0, n, tig, carry);
+      issueQK<F8, 64>(qA, kA + (uint32_t)s * STG, carry);
+      wgWait0(); fenceR(carry);
+      step(0, 1, T{}, I64{}, F{}, T{}, I64{}, F{});
+#pragma unroll 1
+      for (int t = 1; t < tiles - 2; ++t) step(t, t + 1, F{}, I64{}, F{}, T{}, I64{}, F{});
+      step(tiles - 2, tiles - 1, F{}, I64{}, F{}, T{}, IL{}, T{});
+      step(tiles - 1, tiles - 1, F{}, IL{}, T{}, F{}, IL{}, T{});
+      u += (uint32_t)tiles;
+    }
     const int outRow = row0 + ((two && wgU >= 2) ? 2 : 0), qOut = q0 + tq * BQ;
     writeOut<F8>(p, outRow, h, qOut, warp, g, tig, a0, ovf, 1u);
     writeOut<F8>(p, outRow + 1, h, qOut, warp, g, tig, a1, ovf, 4u);
@@ -485,9 +582,9 @@ __global__ void __launch_bounds__(640, 1) stream64x4x2K(const __grid_constant__ 
 #endif
 }
 
-template <bool F8, int LAST, bool PAIR>
-static void launch(const Params& p, int sms, cudaStream_t stream, bool usePdl) {
-  auto kernel = stream64x4x2K<F8, LAST, PAIR>;
+template <bool F8, int LAST, bool PAIR, bool SPARSE = false>
+static void launchOne(const Params& p, int sms, cudaStream_t stream, bool usePdl) {
+  auto kernel = stream64x4x2K<F8, LAST, PAIR, SPARSE>;
   constexpr size_t SM = Lay<F8, PAIR>::BYTES;
   auto check = [](cudaError_t e, const char* what) {
     if (e != cudaSuccess) { fprintf(stderr, "flash90_d64v8: %s failed: %s\n", what, cudaGetErrorString(e)); exit(1); }
@@ -504,6 +601,19 @@ static void launch(const Params& p, int sms, cudaStream_t stream, bool usePdl) {
     cfg.attrs = at; cfg.numAttrs = 1;
     check(cudaLaunchKernelEx(&cfg, kernel, p), "cudaLaunchKernelEx");
   } else kernel<<<grid, 640, SM, stream>>>(p);
+}
+
+template <bool F8, int LAST, bool PAIR>
+static void launch(const Params& p, int sms, cudaStream_t stream, bool usePdl) {
+#if LF_FL64_SEER_PACK != 0
+  if constexpr (F8) {
+    if (p.spBuf) {
+      launchOne<true, LAST, PAIR, true>(p, sms, stream, usePdl);
+      return;
+    }
+  }
+#endif
+  launchOne<F8, LAST, PAIR, false>(p, sms, stream, usePdl);
 }
 }  // namespace d64v8
 

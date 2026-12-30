@@ -4474,7 +4474,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_FL16_SEER_WIDE
   seer::metaDev16Wide().biasReady = false;
 #endif
-#if LF_FL64_SEER
+#if LF_FL64_SEER_ANY
   seer::metaDevD64().biasReady = false;
 #endif
 #endif

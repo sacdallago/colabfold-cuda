@@ -112,6 +112,9 @@ inline LF_TLS bool SPARSE_QK_PASS = false;
 #ifndef LF_FL64_SEER
 #define LF_FL64_SEER 0      // --approx=2, D=64 (Chai-1) 64-tile SeerAttention in stream64x2x2K
 #endif
+#ifndef LF_FL64_SEER_PACK
+#define LF_FL64_SEER_PACK 0 // --approx=2, D=64 (Chai-1) 8-bit packed SeerAttention in stream64x4x2K (L=961..2047)
+#endif
 #ifndef LF_FL_SP_SEER_K
 #define LF_FL_SP_SEER_K 8
 #endif

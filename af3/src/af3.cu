@@ -858,7 +858,7 @@ static int foldMain(int argc, char** argv) {
 #if LF_FL16_SEER_WIDE != 0
   bool seer16WideModel = false;
 #endif
-#if LF_FL64_SEER != 0
+#if LF_FL64_SEER_ANY
   bool seerD64Model = false;
 #endif
 #endif
@@ -889,7 +889,7 @@ static int foldMain(int argc, char** argv) {
     const int wideBit = m == "protenix2" ? 1 : m == "mol1" ? 2 : m == "opendde" ? 4 : 0;
     seer16WideModel = (LF_FL16_SEER_WIDE_MODELS & wideBit) != 0;
 #endif
-#if LF_FL64_SEER != 0
+#if LF_FL64_SEER_ANY
     seerD64Model = (m == "chai1");
 #endif
 #endif
@@ -1708,12 +1708,14 @@ static int foldMain(int argc, char** argv) {
 #else
     constexpr bool seer16WideJob = false;
 #endif
-#if LF_FL64_SEER != 0
+#if LF_FL64_SEER_ANY
+    const bool seerD64Need2x2 = (LF_FL64_SEER != 0) && LF_FL64_2X2 && LF_FLASH64_PVHACC && t.n >= LF_FL64_SEER_MIN_N;
+    const bool seerD64NeedPack = (LF_FL64_SEER_PACK != 0) && LF_FLASH64_V8T && t.p16 && t.n >= LF_FL64_SEER_PACK_MIN_N && t.n <= 2047;
     const bool seerD64Job = seerD64Model && fast && approxAllowed(2) && lfmath::allowApprox() &&
         hopperKernels() && flSpLimit > 0 && t.C == 256 &&
-        t.n >= LF_FL64_SEER_MIN_N && t.n <= seer::MAX_N16 && !sharded(t) && recycleTolerance <= 0 &&
+        t.n <= seer::MAX_N16 && !sharded(t) && recycleTolerance <= 0 &&
         !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
-        LF_FL64_2X2 && LF_FLASH64_PVHACC && gemm16Sms() >= 114 &&
+        (seerD64Need2x2 || seerD64NeedPack) && gemm16Sms() >= 114 &&
         M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n;
 #else
     constexpr bool seerD64Job = false;
@@ -1782,7 +1784,7 @@ static int foldMain(int argc, char** argv) {
       mw.prepare = fl90::prepareSeer16Wide;
     }
 #endif
-#if LF_FL64_SEER
+#if LF_FL64_SEER_ANY
     if (seerD64Job) {
       auto& md = seer::metaDevD64();
       md.pendingN = t.n;
@@ -1839,7 +1841,7 @@ static int foldMain(int argc, char** argv) {
 #if LF_FL16_SEER_WIDE
       if (seer16WideJob && (pass == 0 || seer::metaDev16Wide().used)) seerJob = true;
 #endif
-#if LF_FL64_SEER
+#if LF_FL64_SEER_ANY
       if (seerD64Job && (pass == 0 || seer::metaDevD64().used)) seerJob = true;
 #endif
 #if LF_FL8_SP_SEER_SM100 || LF_FL8_SP_SEER_SM12
