@@ -261,7 +261,7 @@ __global__ void __launch_bounds__(128, 6) repackSmpToBiasWgK(
 }
 
 // Kernel 2: 2-WG Fused WGMMA-V2 true-softmax selector (256 threads = 2 independent WGs for hf=0 & hf=1 + fused Pool + Mask).
-template <bool IS8, bool KSPEC>
+template <bool IS8, bool KSPEC, bool OPT = false>
 __global__ void __launch_bounds__(256, 4) spSoftWgmma2WgFusedK(
     const uint8_t* __restrict__ qU8,
     const void* __restrict__ kPtr,
@@ -289,10 +289,11 @@ __global__ void __launch_bounds__(256, 4) spSoftWgmma2WgFusedK(
   const bool forceLast = (((N - 1) % 64) + 1) <= 48 && !(spDiag & 32);     // (#1270: tail optional)
   uint32_t* itemMaskG = spBuf + 16;
 
+  constexpr int KST = (OPT && IS8) ? 3 : 2;
   union SmemU {
     struct {
-      alignas(1024) uint8_t sK8[2][IS8 ? 2 : 1][IS8 ? 2048 : 16];
-      alignas(1024) half    sK16[2][IS8 ? 1 : 2][IS8 ? 8 : 2048];
+      alignas(1024) uint8_t sK8[2][IS8 ? KST : 1][IS8 ? 2048 : 16];
+      alignas(1024) half    sK16[2][IS8 ? 1 : KST][IS8 ? 8 : 2048];
     } k;
     float sW[2][32][32];
   };
@@ -395,25 +396,41 @@ __global__ void __launch_bounds__(256, 4) spSoftWgmma2WgFusedK(
     loadKAsync(0, 0);
 
     for (int kt = 0; kt < tiles; ++kt) {
-      const int cur = kt & 1;
-      if (kt + 1 < tiles) { loadKAsync(kt + 1, cur ^ 1); cpAsyncWait1(); }
-      else                { cpAsyncWait0(); }
-      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-      wgSync();
+      const int cur = (KST == 3) ? (kt % 3) : (kt & 1);
+      const int nxt = (KST == 3) ? ((kt + 1) % 3) : (cur ^ 1);
+      const size_t blkB = (size_t)h * (size_t)tiles + (size_t)kt;
+      const uint4* bPtr = biasUse + blkB * 4u * 128u;
+      uint32_t mInf = 0u;
+      uint32_t d[16];
+      if constexpr (OPT) {
+        if (kt + 1 < tiles) loadKAsync(kt + 1, nxt);
+        mInf = __ldg(&negUse[blkB * 128u + (size_t)ltid]);
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+          uint4 v = __ldg(&bPtr[c * 128 + ltid]);
+          d[4*c + 0] = v.x; d[4*c + 1] = v.y; d[4*c + 2] = v.z; d[4*c + 3] = v.w;
+        }
+        if (kt + 1 < tiles) cpAsyncWait1();
+        else                cpAsyncWait0();
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+        wgSync();
+      } else {
+        if (kt + 1 < tiles) { loadKAsync(kt + 1, nxt); cpAsyncWait1(); }
+        else                { cpAsyncWait0(); }
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+        wgSync();
+        mInf = __ldg(&negUse[blkB * 128u + (size_t)ltid]);
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+          uint4 v = __ldg(&bPtr[c * 128 + ltid]);
+          d[4*c + 0] = v.x; d[4*c + 1] = v.y; d[4*c + 2] = v.z; d[4*c + 3] = v.w;
+        }
+      }
 
       const uint32_t kAddr = IS8 ? smemAddr(su.k.sK8[wg][cur]) : smemAddr(su.k.sK16[wg][cur]);
       const uint64_t bDesc0 = IS8 ? desc32(kAddr) : desc64(kAddr);
       const uint64_t bDesc1 = IS8 ? 0ull : desc64(kAddr + 32u);
 
-      const size_t blkB = (size_t)h * (size_t)tiles + (size_t)kt;
-      const uint4* bPtr = biasUse + blkB * 4u * 128u;
-      const uint32_t mInf = __ldg(&negUse[blkB * 128u + (size_t)ltid]);
-      uint32_t d[16];
-#pragma unroll
-      for (int c = 0; c < 4; ++c) {
-        uint4 v = __ldg(&bPtr[c * 128 + ltid]);
-        d[4*c + 0] = v.x; d[4*c + 1] = v.y; d[4*c + 2] = v.z; d[4*c + 3] = v.w;
-      }
       fenceR16(d);
       wgFence();
       if constexpr (IS8) {
@@ -426,46 +443,98 @@ __global__ void __launch_bounds__(256, 4) spSoftWgmma2WgFusedK(
       wgWait0();
       fenceR16(d);
 
-      // Restore OOB padding & live -Inf masked lanes post-WGMMA to exact IEEE FP16 -Inf (0xfc00)
-      // so large finite Q*K^T can never revive -Inf, while preserving full finite FP16 range [-65504, +65504] with zero magic cutoffs!
-      if (mInf != 0u) {
-        constexpr uint32_t kNegInfH = 0xfc00u;
+      __half2 hmx0 = *reinterpret_cast<__half2*>(&d[0]);
+      __half2 hmx1 = *reinterpret_cast<__half2*>(&d[1]);
+      bool live0, live1;
+      if constexpr (OPT) {
+        if (__all_sync(~0u, mInf == 0u)) {
+          uint32_t bad0 = (d[0] & 0x7c007c00u) + 0x04000400u;
+          uint32_t bad1 = (d[1] & 0x7c007c00u) + 0x04000400u;
 #pragma unroll
-        for (int i = 0; i < 16; ++i) {
-          const bool liveRow = ((i & 1) == 0) ? (m0 < rowsQ) : (m1 < rowsQ);
-          const uint32_t b0 = (mInf >> (2 * i)) & 1u;
-          const uint32_t b1 = (mInf >> (2 * i + 1)) & 1u;
-          if (liveRow && (b0 | b1)) {
-            if (b0) {
-              const uint32_t lo = d[i] & 0xffffu;
-              if (((lo & 0x7fffu) > 0x7c00u) || (lo == 0x7c00u)) badBits = 1u;
-              d[i] = (d[i] & 0xffff0000u) | kNegInfH;
+          for (int n8 = 1; n8 < 8; ++n8) {
+            bad0 |= (d[2 * n8]     & 0x7c007c00u) + 0x04000400u;
+            bad1 |= (d[2 * n8 + 1] & 0x7c007c00u) + 0x04000400u;
+            hmx0 = __hmax2(hmx0, *reinterpret_cast<__half2*>(&d[2 * n8]));
+            hmx1 = __hmax2(hmx1, *reinterpret_cast<__half2*>(&d[2 * n8 + 1]));
+          }
+          if ((m0 < rowsQ && (bad0 & 0x80008000u)) || (m1 < rowsQ && (bad1 & 0x80008000u))) badBits = 1u;
+          live0 = true;
+          live1 = true;
+        } else {
+          if (mInf != 0u) {
+            constexpr uint32_t kNegInfH = 0xfc00u;
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+              const bool liveRow = ((i & 1) == 0) ? (m0 < rowsQ) : (m1 < rowsQ);
+              const uint32_t b0 = (mInf >> (2 * i)) & 1u;
+              const uint32_t b1 = (mInf >> (2 * i + 1)) & 1u;
+              if (liveRow && (b0 | b1)) {
+                if (b0) {
+                  const uint32_t lo = d[i] & 0xffffu;
+                  if (((lo & 0x7fffu) > 0x7c00u) || (lo == 0x7c00u)) badBits = 1u;
+                  d[i] = (d[i] & 0xffff0000u) | kNegInfH;
+                }
+                if (b1) {
+                  const uint32_t hi = d[i] >> 16;
+                  if (((hi & 0x7fffu) > 0x7c00u) || (hi == 0x7c00u)) badBits = 1u;
+                  d[i] = (d[i] & 0x0000ffffu) | (kNegInfH << 16);
+                }
+              }
             }
-            if (b1) {
-              const uint32_t hi = d[i] >> 16;
-              if (((hi & 0x7fffu) > 0x7c00u) || (hi == 0x7c00u)) badBits = 1u;
-              d[i] = (d[i] & 0x0000ffffu) | (kNegInfH << 16);
+          }
+          hmx0 = *reinterpret_cast<__half2*>(&d[0]);
+          hmx1 = *reinterpret_cast<__half2*>(&d[1]);
+          if (m0 < rowsQ) badBits |= isBadH2(d[0], mInf & 3u);
+          if (m1 < rowsQ) badBits |= isBadH2(d[1], (mInf >> 2) & 3u);
+#pragma unroll
+          for (int n8 = 1; n8 < 8; ++n8) {
+            if (m0 < rowsQ) badBits |= isBadH2(d[2 * n8],     (mInf >> (4 * n8)) & 3u);
+            if (m1 < rowsQ) badBits |= isBadH2(d[2 * n8 + 1], (mInf >> (4 * n8 + 2)) & 3u);
+            hmx0 = __hmax2(hmx0, *reinterpret_cast<__half2*>(&d[2 * n8]));
+            hmx1 = __hmax2(hmx1, *reinterpret_cast<__half2*>(&d[2 * n8 + 1]));
+          }
+          live0 = wmax4(((~mInf) & 0x33333333u) ? 1.f : 0.f) > 0.f;
+          live1 = wmax4(((~mInf) & 0xccccccccu) ? 1.f : 0.f) > 0.f;
+        }
+      } else {
+        if (mInf != 0u) {
+          constexpr uint32_t kNegInfH = 0xfc00u;
+#pragma unroll
+          for (int i = 0; i < 16; ++i) {
+            const bool liveRow = ((i & 1) == 0) ? (m0 < rowsQ) : (m1 < rowsQ);
+            const uint32_t b0 = (mInf >> (2 * i)) & 1u;
+            const uint32_t b1 = (mInf >> (2 * i + 1)) & 1u;
+            if (liveRow && (b0 | b1)) {
+              if (b0) {
+                const uint32_t lo = d[i] & 0xffffu;
+                if (((lo & 0x7fffu) > 0x7c00u) || (lo == 0x7c00u)) badBits = 1u;
+                d[i] = (d[i] & 0xffff0000u) | kNegInfH;
+              }
+              if (b1) {
+                const uint32_t hi = d[i] >> 16;
+                if (((hi & 0x7fffu) > 0x7c00u) || (hi == 0x7c00u)) badBits = 1u;
+                d[i] = (d[i] & 0x0000ffffu) | (kNegInfH << 16);
+              }
             }
           }
         }
-      }
-
-      __half2 hmx0 = *reinterpret_cast<__half2*>(&d[0]);
-      __half2 hmx1 = *reinterpret_cast<__half2*>(&d[1]);
-      if (m0 < rowsQ) badBits |= isBadH2(d[0], mInf & 3u);
-      if (m1 < rowsQ) badBits |= isBadH2(d[1], (mInf >> 2) & 3u);
+        hmx0 = *reinterpret_cast<__half2*>(&d[0]);
+        hmx1 = *reinterpret_cast<__half2*>(&d[1]);
+        if (m0 < rowsQ) badBits |= isBadH2(d[0], mInf & 3u);
+        if (m1 < rowsQ) badBits |= isBadH2(d[1], (mInf >> 2) & 3u);
 #pragma unroll
-      for (int n8 = 1; n8 < 8; ++n8) {
-        if (m0 < rowsQ) badBits |= isBadH2(d[2 * n8],     (mInf >> (4 * n8)) & 3u);
-        if (m1 < rowsQ) badBits |= isBadH2(d[2 * n8 + 1], (mInf >> (4 * n8 + 2)) & 3u);
-        hmx0 = __hmax2(hmx0, *reinterpret_cast<__half2*>(&d[2 * n8]));
-        hmx1 = __hmax2(hmx1, *reinterpret_cast<__half2*>(&d[2 * n8 + 1]));
+        for (int n8 = 1; n8 < 8; ++n8) {
+          if (m0 < rowsQ) badBits |= isBadH2(d[2 * n8],     (mInf >> (4 * n8)) & 3u);
+          if (m1 < rowsQ) badBits |= isBadH2(d[2 * n8 + 1], (mInf >> (4 * n8 + 2)) & 3u);
+          hmx0 = __hmax2(hmx0, *reinterpret_cast<__half2*>(&d[2 * n8]));
+          hmx1 = __hmax2(hmx1, *reinterpret_cast<__half2*>(&d[2 * n8 + 1]));
+        }
+        live0 = wmax4(((~mInf) & 0x33333333u) ? 1.f : 0.f) > 0.f;
+        live1 = wmax4(((~mInf) & 0xccccccccu) ? 1.f : 0.f) > 0.f;
       }
       float2 fm0 = __half22float2(hmx0), fm1 = __half22float2(hmx1);
       float mx0 = wmax4(fmaxf(fm0.x, fm0.y));
       float mx1 = wmax4(fmaxf(fm1.x, fm1.y));
-      const bool live0 = wmax4(((~mInf) & 0x33333333u) ? 1.f : 0.f) > 0.f;
-      const bool live1 = wmax4(((~mInf) & 0xccccccccu) ? 1.f : 0.f) > 0.f;
       const bool ok0 = live0 && !isnan(mx0) && !isinf(mx0);
       const bool ok1 = live1 && !isnan(mx1) && !isinf(mx1);
       if ((m0 < rowsQ && live0 && !ok0) || (m1 < rowsQ && live1 && !ok1)) badBits = 1u;
@@ -492,8 +561,9 @@ __global__ void __launch_bounds__(256, 4) spSoftWgmma2WgFusedK(
         sLse[wg][m0][kt] = (ok0 && s0 > 0.f) ? (mx0 + log2f(s0)) : -1e30f;
         sLse[wg][m1][kt] = (ok1 && s1 > 0.f) ? (mx1 + log2f(s1)) : -1e30f;
       }
-      wgSync();
+      if constexpr (KST != 3) wgSync();
     }
+    if constexpr (KST == 3) wgSync();
     for (int qt = lwarp; qt < tiles; qt += 4) {     // this row's tile masses, by the half's own four warps
       float myP = 0.f, tlm = 0.f;
       bool bad = false;
@@ -738,15 +808,28 @@ extern "C" bool spSoftWgmmaSelect(
       reinterpret_cast<uint32_t*>(st[dev].dBiasWg2), st[dev].dNegInfMask2);
   const uint4* b2 = stg ? st[dev].dBiasWg2 : nullptr; const uint32_t* m2 = stg ? st[dev].dNegInfMask2 : nullptr; const int nrK = two ? 2 : 1;
 
+  static const bool spswOpt = (getenv("AF3_SPSW_OPT") && atoi(getenv("AF3_SPSW_OPT")) != 0);
   const uint8_t* qU8 = static_cast<const uint8_t*>(qPtr);
   if (is8) {
-    spsw::spSoftWgmma2WgFusedK<true, true><<<dim3((unsigned)g8Cnt, (unsigned)heads), 256, 0, stream>>>(
-        qU8, kPtr, st[dev].dBiasWg, st[dev].dNegInfMask, st[dev].dBadHead, spBuf, qLayout, kT, kvRg4, heads, n, tiles,
-        itemKind, spDiag, effMinKeep, shKey, shAll, poolPct, thrPct, massFloor, b2, m2, nrK);
+    if (spswOpt) {
+      spsw::spSoftWgmma2WgFusedK<true, true, true><<<dim3((unsigned)g8Cnt, (unsigned)heads), 256, 0, stream>>>(
+          qU8, kPtr, st[dev].dBiasWg, st[dev].dNegInfMask, st[dev].dBadHead, spBuf, qLayout, kT, kvRg4, heads, n, tiles,
+          itemKind, spDiag, effMinKeep, shKey, shAll, poolPct, thrPct, massFloor, b2, m2, nrK);
+    } else {
+      spsw::spSoftWgmma2WgFusedK<true, true><<<dim3((unsigned)g8Cnt, (unsigned)heads), 256, 0, stream>>>(
+          qU8, kPtr, st[dev].dBiasWg, st[dev].dNegInfMask, st[dev].dBadHead, spBuf, qLayout, kT, kvRg4, heads, n, tiles,
+          itemKind, spDiag, effMinKeep, shKey, shAll, poolPct, thrPct, massFloor, b2, m2, nrK);
+    }
   } else if (kSpec) {
-    spsw::spSoftWgmma2WgFusedK<false, true><<<dim3((unsigned)g8Cnt, (unsigned)heads), 256, 0, stream>>>(
-        qU8, kPtr, st[dev].dBiasWg, st[dev].dNegInfMask, st[dev].dBadHead, spBuf, qLayout, kT, kvRg4, heads, n, tiles,
-        itemKind, spDiag, effMinKeep, shKey, shAll, poolPct, thrPct, massFloor, b2, m2, nrK);
+    if (spswOpt) {
+      spsw::spSoftWgmma2WgFusedK<false, true, true><<<dim3((unsigned)g8Cnt, (unsigned)heads), 256, 0, stream>>>(
+          qU8, kPtr, st[dev].dBiasWg, st[dev].dNegInfMask, st[dev].dBadHead, spBuf, qLayout, kT, kvRg4, heads, n, tiles,
+          itemKind, spDiag, effMinKeep, shKey, shAll, poolPct, thrPct, massFloor, b2, m2, nrK);
+    } else {
+      spsw::spSoftWgmma2WgFusedK<false, true><<<dim3((unsigned)g8Cnt, (unsigned)heads), 256, 0, stream>>>(
+          qU8, kPtr, st[dev].dBiasWg, st[dev].dNegInfMask, st[dev].dBadHead, spBuf, qLayout, kT, kvRg4, heads, n, tiles,
+          itemKind, spDiag, effMinKeep, shKey, shAll, poolPct, thrPct, massFloor, b2, m2, nrK);
+    }
   } else {
     spsw::spSoftWgmma2WgFusedK<false, false><<<dim3((unsigned)g8Cnt, (unsigned)heads), 256, 0, stream>>>(
         qU8, kPtr, st[dev].dBiasWg, st[dev].dNegInfMask, st[dev].dBadHead, spBuf, qLayout, kT, kvRg4, heads, n, tiles,
