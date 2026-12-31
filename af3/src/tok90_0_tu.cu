@@ -95,6 +95,7 @@ template __global__ void tok90R4_128ctaK<true, 2, false, false, true>(const __gr
 template __global__ void tok90R4_128ctaK<true, 2, true, false, false>(const __grid_constant__ R2TailParams p);
 template __global__ void tok90R4_128ctaK<true, 2, true, false, true>(const __grid_constant__ R2TailParams p);
 template __global__ void tok90R4_128ctaK<true, 2, true, true, false>(const __grid_constant__ R2TailParams p);
+// (not a template: tok90R4_128ctaK_B8)
 template __global__ void tok90_6wg_pv8tK<false, 16, false, false>(const __grid_constant__ VtParams p);
 template __global__ void tok90_6wg_pv8tK<false, 32, false, false>(const __grid_constant__ VtParams p);
 template __global__ void tok90_6wg_pv8tK<false, 48, false, false>(const __grid_constant__ VtParams p);

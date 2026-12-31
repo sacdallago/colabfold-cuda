@@ -92,12 +92,16 @@ inline bool tokR4E8On() {
   static const bool v = getenv("AF3_TOK_R4_E8") && atoi(getenv("AF3_TOK_R4_E8")) != 0 && !getenv("AF3_QKVG8_TILE");
   return v;
 }
+inline bool tokR4B8On() {
+  static const bool v = getenv("AF3_TOK_R4_B8") && atoi(getenv("AF3_TOK_R4_B8")) > 0;
+  return v;
+}
 inline bool tokB8Takes(int n, int heads) {
 #ifdef LF_EF2_BUILD
   (void)n; (void)heads;
   return false;
 #else
-  if (heads == 16 && n >= 193 && n <= 208 && tokR4E8On() && tokDeviceSms() >= 128) return true;
+  if (heads == 16 && n >= 193 && n <= 208 && (tokR4E8On() || tokR4B8On()) && tokDeviceSms() >= 128) return true;
   if (heads != 16 || n < 385 || n > tokMaxN()) return false;
   const int qt = (n + BQ - 1) / BQ, last = n - (qt - 1) * BQ;
   if ((n <= 400) || qt == 10 || qt == 13 || qt == 16 || qt == 19 || qt == 22) return true;
@@ -718,6 +722,22 @@ inline void runR4OneWave(const half* qkvg, const half* bias, int stride, half* o
         //  keys 128..207), so it lives in the level-2 instance only and has its own switch)
         static const bool tokT80 = !(getenv("AF3_TOK_T80") && !atoi(getenv("AF3_TOK_T80")));
         if (tokT80) {
+          if constexpr (E8 && AP == 2) {
+            if (tokR4B8On() && TOK90_BIAS8 != nullptr && TOK90_BIAS8_STRIDE >= stride && (TOK90_BIAS8_STRIDE & 63) == 0 &&
+                lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) {
+              R2TailParams pb = pw;
+              const uint64_t s8 = (uint64_t)TOK90_BIAS8_STRIDE;
+              pb.mb  = tokMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, TOK90_BIAS8, { s8, (uint64_t)n, (uint64_t)heads },
+                               { s8, (uint64_t)n * s8 }, { 64u, 64u, 1u }, CU_TENSOR_MAP_SWIZZLE_64B, tokBL2p(n));
+              pb.mbT = tokMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, TOK90_BIAS8, { s8, (uint64_t)n, (uint64_t)heads },
+                               { s8, (uint64_t)n * s8 }, { 16u, 64u, 1u }, CU_TENSOR_MAP_SWIZZLE_NONE, tokBL2p(n));
+              const size_t smemB8 = step196 ? (size_t)smemStep196 : (size_t)LayR4_128B8::BYTES;
+              static LF_TLS bool readyB8 = false;
+              if (!readyB8) { CK(cudaFuncSetAttribute(tok90R4_128ctaK_B8, cudaFuncAttributeMaxDynamicSharedMemorySize, smemStep196)); readyB8 = true; }
+              pdlLaunch(tok90R4_128ctaK_B8, grid128, dim3(LayR4_128B8::THREADS), smemB8, pb);
+              return;
+            }
+          }
           auto k80 = tok90R4_128ctaK<E8, AP, true, true>;
           static LF_TLS bool ready80 = false;
           if (!ready80) {

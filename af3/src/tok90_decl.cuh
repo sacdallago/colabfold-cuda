@@ -300,6 +300,33 @@ static_assert(LayR4_128T<true>::STAGE % 1024 == 0 && LayR4_128T<true>::OFF_T3 % 
               "tok90R4_128ctaK: SW128 K / V tiles need 1,024-B aligned bases");
 template <bool E8, int AP_MODE = 0, bool W128 = false, bool T80 = false, bool FT = false>
 __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const __grid_constant__ R2TailParams p);
+
+struct LayR4_128B8 {
+  static constexpr int B_STR   = 4096;
+  static constexpr int B_TSTR  = 1024;
+  static constexpr int KVP     = 64 * 128;               // 8,192 B (SW128 FP16 K or V)
+  static constexpr int KVP_T   = 16 * 128;
+  static constexpr int KV_T    = 16 * D * 2;               // 2,048 B
+  static constexpr int STAGE   = B_STR + 4 * KVP;        // 36,864 B (>= 3*4096 + 2*8192 = 28,672 B)
+  static constexpr int TAIL    = B_TSTR + 4 * KVP_T;     // 9,216 B (>= 3*1024 + 2*2048 = 7,168 B)
+  static constexpr int OFF_T3  = 3 * STAGE;              // 110,592 B
+  static constexpr int QGS     = OFF_T3 + TAIL;          // 119,808 B
+  static constexpr int GGS     = QGS + 3 * KV_B;         // 138,240 B
+  static constexpr int ONES    = GGS + 3 * KV_B;         // 156,672 B
+  static constexpr int BARS    = ONES + 512;             // 157,184 B
+  static constexpr int BYTES   = BARS + 6 * 8;           // 157,232 B <= 167,936 B
+  static constexpr int THREADS = 384;
+};
+static_assert(LayR4_128B8::BYTES <= 167936, "tok90R4_128ctaK_B8 smem");
+static_assert(LayR4_128B8::STAGE % 1024 == 0 && LayR4_128B8::OFF_T3 % 1024 == 0 && (3 * LayR4_128B8::B_TSTR) % 1024 == 0 &&
+              (3 * LayR4_128B8::B_STR + 3 * LayR4_128B8::B_TSTR) % 1024 == 0 &&
+              (LayR4_128B8::B_STR + LayR4_128B8::B_TSTR) % 1024 == 0,
+              "tok90R4_128ctaK_B8: SW128 K/V bases must be 1024-B aligned");
+
+// FP16 Q/K/V preserved 100% intact with E4M3 packed 8-bit bias (TOK90_BIAS8) + T80 merged 80-key tail
+
+__global__ void __launch_bounds__(LayR4_128B8::THREADS, 1) tok90R4_128ctaK_B8(const __grid_constant__ R2TailParams p);
+
 template <bool B8, bool G8 = false>
 __global__ void __launch_bounds__(LayR4_128E8<B8>::THREADS, 1) tok90R4_128E8K(const __grid_constant__ R2TailParams p);
 // the shipped forms, by test_tok90 on a GH200 (us a call over 24 back to back, against flashGridHalf's 64-key form; one sample):
